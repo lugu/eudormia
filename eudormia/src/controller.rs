@@ -1,0 +1,115 @@
+use crate::{
+    firewall::Firewall,
+    schedule::{Schedule, TimeOfWeek, MINUTES_PER_WEEK},
+    timer::OneShotTimer,
+};
+
+#[derive(Debug)]
+pub enum ControllerError {
+    Firewall(crate::firewall::FirewallError),
+    Timer(crate::timer::TimerError),
+}
+impl std::fmt::Display for ControllerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Firewall(e) => e.fmt(f),
+            Self::Timer(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for ControllerError {}
+impl From<crate::firewall::FirewallError> for ControllerError {
+    fn from(e: crate::firewall::FirewallError) -> Self {
+        Self::Firewall(e)
+    }
+}
+impl From<crate::timer::TimerError> for ControllerError {
+    fn from(e: crate::timer::TimerError) -> Self {
+        Self::Timer(e)
+    }
+}
+
+/// Couples schedule evaluation to firewall changes and a single next transition.
+pub struct Controller<F, T> {
+    schedule: Schedule,
+    firewall: F,
+    timer: T,
+}
+
+impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
+    pub fn new(schedule: Schedule, firewall: F, timer: T) -> Self {
+        Self {
+            schedule,
+            firewall,
+            timer,
+        }
+    }
+    pub fn start(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
+        self.reconcile(now)
+    }
+    pub fn on_timer_fired(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
+        self.reconcile(now)
+    }
+    pub fn firewall(&self) -> &F {
+        &self.firewall
+    }
+    pub fn timer(&self) -> &T {
+        &self.timer
+    }
+    pub fn timer_mut(&mut self) -> &mut T {
+        &mut self.timer
+    }
+    pub fn into_parts(self) -> (F, T) {
+        (self.firewall, self.timer)
+    }
+
+    fn reconcile(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
+        self.firewall
+            .set_global_block(self.schedule.is_blocked(now))?;
+        match self.schedule.minutes_until_change(now) {
+            Some(delta) => self.timer.arm(TimeOfWeek::from_week_minute(
+                (now.minute_of_week() + delta) % MINUTES_PER_WEEK,
+            ))?,
+            None => self.timer.disarm()?,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        firewall::FakeFirewall,
+        schedule::{BlockPeriod, Weekday},
+        timer::FakeTimer,
+    };
+
+    #[test]
+    fn arms_only_the_next_schedule_edge() {
+        let schedule = Schedule::new(&[BlockPeriod {
+            days: vec![Weekday::Monday],
+            start_minute: 9 * 60,
+            end_minute: 10 * 60,
+        }])
+        .unwrap();
+        let mut controller =
+            Controller::new(schedule, FakeFirewall::default(), FakeTimer::default());
+        controller
+            .start(TimeOfWeek::new(Weekday::Monday, 8, 30).unwrap())
+            .unwrap();
+        assert!(!controller.firewall().is_blocked());
+        assert_eq!(
+            controller.timer().deadline(),
+            Some(TimeOfWeek::new(Weekday::Monday, 9, 0).unwrap())
+        );
+        controller
+            .on_timer_fired(TimeOfWeek::new(Weekday::Monday, 9, 0).unwrap())
+            .unwrap();
+        assert!(controller.firewall().is_blocked());
+        assert_eq!(
+            controller.timer().deadline(),
+            Some(TimeOfWeek::new(Weekday::Monday, 10, 0).unwrap())
+        );
+    }
+}

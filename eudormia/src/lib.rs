@@ -1,0 +1,20 @@
+//! Eudormia's Milestone 1 scheduling core.
+//!
+//! The core deliberately has no polling loop: it evaluates a schedule on start
+//! and after each one-shot timer notification, then arms exactly one next edge.
+
+pub mod config;
+pub mod controller;
+pub mod firewall;
+pub mod network;
+pub mod schedule;
+pub mod timer;
+
+pub use config::{Config, ConfigError};
+pub use controller::{Controller, ControllerError};
+pub use firewall::{FakeFirewall, Firewall, FirewallError, NftablesFirewall};
+pub use network::{Interfaces, NetworkError};
+pub use schedule::{Schedule, ScheduleError, TimeOfWeek, Weekday};
+#[cfg(target_os = "linux")]
+pub use timer::{local_time_of_week, LinuxTimer};
+pub use timer::{FakeTimer, OneShotTimer, TimerError};

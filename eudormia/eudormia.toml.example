@@ -1,0 +1,7 @@
+# All named periods block every LAN client from forwarding to the WAN.
+# Times use 24-hour local time. An end before its start continues into next day.
+
+[[block]]
+days = ["monday", "tuesday", "wednesday", "thursday", "friday"]
+start = "21:00"
+end = "07:00"

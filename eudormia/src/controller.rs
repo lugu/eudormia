@@ -50,6 +50,23 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
     pub fn on_timer_fired(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
         self.reconcile(now)
     }
+    /// Replaces the active schedule and immediately applies its current state.
+    pub fn replace_schedule(
+        &mut self,
+        schedule: Schedule,
+        now: TimeOfWeek,
+    ) -> Result<(), ControllerError> {
+        let previous = std::mem::replace(&mut self.schedule, schedule);
+        if let Err(error) = self.reconcile(now) {
+            self.schedule = previous;
+            // A firewall update can succeed before timer arming fails. Best
+            // effort reconciliation restores the prior policy before the
+            // caller reports the failed replacement.
+            let _ = self.reconcile(now);
+            return Err(error);
+        }
+        Ok(())
+    }
     pub fn firewall(&self) -> &F {
         &self.firewall
     }
@@ -111,5 +128,54 @@ mod tests {
             controller.timer().deadline(),
             Some(TimeOfWeek::new(Weekday::Monday, 10, 0).unwrap())
         );
+    }
+
+    #[test]
+    fn replacing_schedule_reconciles_immediately() {
+        let mut controller = Controller::new(
+            Schedule::default(),
+            FakeFirewall::default(),
+            FakeTimer::default(),
+        );
+        controller
+            .start(TimeOfWeek::new(Weekday::Monday, 9, 30).unwrap())
+            .unwrap();
+        let replacement = Schedule::new(&[BlockPeriod {
+            days: vec![Weekday::Monday],
+            start_minute: 9 * 60,
+            end_minute: 10 * 60,
+        }])
+        .unwrap();
+        controller
+            .replace_schedule(
+                replacement,
+                TimeOfWeek::new(Weekday::Monday, 9, 30).unwrap(),
+            )
+            .unwrap();
+        assert!(controller.firewall().is_blocked());
+        assert_eq!(
+            controller.timer().deadline(),
+            Some(TimeOfWeek::new(Weekday::Monday, 10, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn failed_schedule_replacement_restores_previous_firewall_state() {
+        let mut timer = FakeTimer::default();
+        timer.fail_next("timer failed");
+        let replacement = Schedule::new(&[BlockPeriod {
+            days: vec![Weekday::Monday],
+            start_minute: 9 * 60,
+            end_minute: 10 * 60,
+        }])
+        .unwrap();
+        let mut controller = Controller::new(Schedule::default(), FakeFirewall::default(), timer);
+        assert!(controller
+            .replace_schedule(
+                replacement,
+                TimeOfWeek::new(Weekday::Monday, 9, 30).unwrap()
+            )
+            .is_err());
+        assert!(!controller.firewall().is_blocked());
     }
 }

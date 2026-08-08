@@ -64,6 +64,13 @@ impl LinuxTimer {
 }
 
 #[cfg(target_os = "linux")]
+impl AsRawFd for LinuxTimer {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl OneShotTimer for LinuxTimer {
     fn arm(&mut self, deadline: TimeOfWeek) -> Result<(), TimerError> {
         let seconds = seconds_until(deadline)?;
@@ -164,6 +171,7 @@ fn os_error(context: &str) -> TimerError {
 pub struct FakeTimer {
     deadline: Option<TimeOfWeek>,
     arms: Vec<TimeOfWeek>,
+    fail_next: Option<String>,
 }
 
 impl FakeTimer {
@@ -173,10 +181,16 @@ impl FakeTimer {
     pub fn arms(&self) -> &[TimeOfWeek] {
         &self.arms
     }
+    pub fn fail_next(&mut self, message: impl Into<String>) {
+        self.fail_next = Some(message.into());
+    }
 }
 
 impl OneShotTimer for FakeTimer {
     fn arm(&mut self, deadline: TimeOfWeek) -> Result<(), TimerError> {
+        if let Some(message) = self.fail_next.take() {
+            return Err(TimerError(message));
+        }
         self.deadline = Some(deadline);
         self.arms.push(deadline);
         Ok(())

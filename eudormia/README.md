@@ -15,3 +15,13 @@ is exclusive.
 `Firewall` and `OneShotTimer` remain explicit platform boundaries.
 
 Run `cargo test`, or start the daemon with `cargo run -- /path/to/config.toml`.
+
+## Web schedule editor
+
+Milestone 2 serves an embedded, dependency-free editor at `http://router:8080`
+while the daemon is running. It exposes `GET` and `PUT /api/schedule`; the JSON
+document is `{ "blocks": [{ "days": ["monday"], "start": "21:00", "end":
+"07:00" }] }`. A successful PUT validates the complete schedule, atomically
+replaces the TOML file, and immediately reconciles the live firewall and its
+next timer edge. Set `EUDORMIA_LISTEN=127.0.0.1:8080` (or another address) to
+restrict or change the listener.

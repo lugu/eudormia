@@ -9,6 +9,7 @@ pub mod firewall;
 pub mod network;
 pub mod schedule;
 pub mod timer;
+pub mod web;
 
 pub use config::{Config, ConfigError};
 pub use controller::{Controller, ControllerError};
@@ -18,3 +19,4 @@ pub use schedule::{Schedule, ScheduleError, TimeOfWeek, Weekday};
 #[cfg(target_os = "linux")]
 pub use timer::{local_time_of_week, LinuxTimer};
 pub use timer::{FakeTimer, OneShotTimer, TimerError};
+pub use web::serve as serve_web;

@@ -1,4 +1,7 @@
-use crate::schedule::{BlockPeriod, Schedule, ScheduleError, Weekday};
+use crate::{
+    schedule::{BlockPeriod, Schedule, ScheduleError, Weekday},
+    security,
+};
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -10,6 +13,18 @@ pub struct Config {
     /// Devices which always bypass scheduled and on-demand restrictions.
     /// Values are stored in canonical lower-case `aa:bb:cc:dd:ee:ff` form.
     pub exempt_macs: Vec<String>,
+    /// Salted PIN verifier, never the PIN itself.
+    pub pin_hash: Option<String>,
+    /// `active`, `stopped`, or an absolute Unix timestamp for a pause.
+    pub control: ControlState,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ControlState {
+    #[default]
+    Active,
+    Stopped,
+    PausedUntil(i64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,6 +65,8 @@ pub enum ConfigError {
         index: usize,
         value: String,
     },
+    Pin(String),
+    Control(String),
 }
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -70,6 +87,8 @@ impl fmt::Display for ConfigError {
                 f,
                 "exempt MAC {index}: invalid address {value:?}; expected aa:bb:cc:dd:ee:ff"
             ),
+            Self::Pin(message) => write!(f, "invalid PIN configuration: {message}"),
+            Self::Control(message) => write!(f, "invalid control state: {message}"),
         }
     }
 }
@@ -103,6 +122,19 @@ impl Config {
     }
     pub fn to_toml(&self) -> String {
         let mut output = String::new();
+        if let Some(hash) = &self.pin_hash {
+            output.push_str(&format!("pin_hash = {hash:?}\n"));
+        }
+        match self.control {
+            ControlState::Active => {}
+            ControlState::Stopped => output.push_str("control = \"stopped\"\n"),
+            ControlState::PausedUntil(until) => {
+                output.push_str(&format!("pause_until = {until}\n"))
+            }
+        }
+        if self.pin_hash.is_some() || self.control != ControlState::Active {
+            output.push('\n');
+        }
         if !self.exempt_macs.is_empty() {
             output.push_str("exempt_macs = [");
             for (index, mac) in self.exempt_macs.iter().enumerate() {
@@ -154,6 +186,8 @@ impl Config {
         let config = Self {
             block: blocks,
             exempt_macs: json.exempt_macs,
+            pin_hash: None,
+            control: ControlState::Active,
         };
         config.validate_macs()?;
         config.schedule()?;
@@ -211,9 +245,49 @@ impl Config {
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| syntax(number + 1, "expected key = value"))?;
-            if key.trim() == "exempt_macs" && active.is_none() {
-                config.exempt_macs = parse_strings(value.trim(), number + 1)?;
-                continue;
+            if active.is_none() {
+                match key.trim() {
+                    "exempt_macs" => {
+                        config.exempt_macs = parse_strings(value.trim(), number + 1)?;
+                        continue;
+                    }
+                    "pin_hash" => {
+                        let value = parse_string(value.trim(), number + 1)?;
+                        if !valid_pin_hash(&value) {
+                            return Err(ConfigError::Pin("unsupported verifier".into()));
+                        };
+                        config.pin_hash = Some(value);
+                        continue;
+                    }
+                    "pin" => {
+                        let pin = parse_string(value.trim(), number + 1)?;
+                        config.pin_hash = Some(security::hash_pin(&pin).map_err(ConfigError::Pin)?);
+                        continue;
+                    }
+                    "control" => {
+                        let value = parse_string(value.trim(), number + 1)?;
+                        config.control = match value.as_str() {
+                            "active" => ControlState::Active,
+                            "stopped" => ControlState::Stopped,
+                            _ => {
+                                return Err(ConfigError::Control(
+                                    "control must be active or stopped".into(),
+                                ))
+                            }
+                        };
+                        continue;
+                    }
+                    "pause_until" => {
+                        let until = value.trim().parse().map_err(|_| {
+                            ConfigError::Control(
+                                "pause_until must be an integer Unix timestamp".into(),
+                            )
+                        })?;
+                        config.control = ControlState::PausedUntil(until);
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let block = active
                 .as_mut()
@@ -258,6 +332,16 @@ impl Config {
     pub fn exempt_macs(&self) -> &[String] {
         &self.exempt_macs
     }
+    pub fn pin_hash(&self) -> Option<&str> {
+        self.pin_hash.as_deref()
+    }
+    pub fn set_pin(&mut self, pin: Option<&str>) -> Result<(), ConfigError> {
+        self.pin_hash = pin
+            .map(security::hash_pin)
+            .transpose()
+            .map_err(ConfigError::Pin)?;
+        Ok(())
+    }
     fn validate_macs(&self) -> Result<(), ConfigError> {
         for (index, mac) in self.exempt_macs.iter().enumerate() {
             if !is_mac_address(mac) {
@@ -269,6 +353,17 @@ impl Config {
         }
         Ok(())
     }
+}
+fn valid_pin_hash(value: &str) -> bool {
+    let mut parts = value.split('$');
+    parts.next() == Some("sha256")
+        && parts
+            .next()
+            .and_then(|rounds| rounds.parse::<u32>().ok())
+            .is_some_and(|rounds| (security::MIN_ROUNDS..=security::MAX_ROUNDS).contains(&rounds))
+        && parts.next().is_some()
+        && parts.next().is_some()
+        && parts.next().is_none()
 }
 fn syntax(line: usize, message: impl Into<String>) -> ConfigError {
     ConfigError::Toml {
@@ -553,5 +648,15 @@ mod tests {
         assert_eq!(config.exempt_macs(), ["aa:bb:cc:dd:ee:ff"]);
         assert_eq!(Config::from_json(&config.to_json()).unwrap(), config);
         assert!(Config::parse("exempt_macs = [\"not-a-mac\"]").is_err());
+    }
+    #[test]
+    fn persists_hashed_pin_and_control_state() {
+        let config = Config::parse("pin = \"1234\"\ncontrol = \"stopped\"").unwrap();
+        assert!(config.pin_hash().is_some());
+        assert_eq!(config.control, ControlState::Stopped);
+        assert!(!config.to_toml().contains("1234"));
+        assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);
+        let paused = Config::parse("pause_until = 12345").unwrap();
+        assert_eq!(paused.control, ControlState::PausedUntil(12345));
     }
 }

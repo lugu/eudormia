@@ -21,6 +21,12 @@ pub trait Firewall {
         blocked: bool,
         exempt_macs: &[String],
     ) -> Result<(), FirewallError>;
+    fn teardown(&mut self) -> Result<(), FirewallError> {
+        self.set_global_block(false, &[])
+    }
+    fn diagnostic(&self) -> Result<String, FirewallError> {
+        Ok("firewall policy reconciled".into())
+    }
 }
 
 /// Firewall backend for OpenWrt's nftables stack.
@@ -121,6 +127,29 @@ impl Firewall for NftablesFirewall {
             )))
         }
     }
+    fn teardown(&mut self) -> Result<(), FirewallError> {
+        let output = Command::new(&self.nft_path)
+            .args(["delete", "table", "inet", "eudormia"])
+            .output()
+            .map_err(|e| FirewallError(format!("could not execute nft: {e}")))?;
+        // A missing table is already a successful teardown from our point of view.
+        if output.status.success()
+            || String::from_utf8_lossy(&output.stderr).contains("No such file")
+        {
+            Ok(())
+        } else {
+            Err(FirewallError(format!(
+                "could not remove Eudormia table: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
+    }
+    fn diagnostic(&self) -> Result<String, FirewallError> {
+        Ok(format!(
+            "nftables policy reconciled for LAN {} to WAN {}",
+            self.lan_interface, self.wan_interface
+        ))
+    }
 }
 
 fn nft_string(value: &str) -> Option<String> {
@@ -134,6 +163,7 @@ pub struct FakeFirewall {
     transitions: Vec<bool>,
     fail_next: Option<String>,
     exempt_macs: Vec<String>,
+    teardowns: usize,
 }
 
 impl FakeFirewall {
@@ -148,6 +178,9 @@ impl FakeFirewall {
     }
     pub fn exempt_macs(&self) -> &[String] {
         &self.exempt_macs
+    }
+    pub fn teardowns(&self) -> usize {
+        self.teardowns
     }
 }
 
@@ -164,6 +197,14 @@ impl Firewall for FakeFirewall {
         self.exempt_macs = exempt_macs.to_vec();
         self.transitions.push(blocked);
         Ok(())
+    }
+    fn teardown(&mut self) -> Result<(), FirewallError> {
+        self.teardowns += 1;
+        self.blocked = false;
+        Ok(())
+    }
+    fn diagnostic(&self) -> Result<String, FirewallError> {
+        Ok(format!("fake firewall: blocked={}", self.blocked))
     }
 }
 

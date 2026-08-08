@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 use eudormia::{local_time_of_week, LinuxTimer};
-use eudormia::{Config, Controller, Interfaces, NftablesFirewall};
+use eudormia::{Config, ControlState, Controller, Interfaces, NftablesFirewall, WebAction};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::{
@@ -28,9 +28,10 @@ fn run(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let timer = LinuxTimer::new()?;
     let interfaces = Interfaces::detect()?;
     let firewall = NftablesFirewall::new(interfaces.lan, interfaces.wan);
-    let mut initial =
-        Controller::new(schedule, firewall, timer).with_exempt_macs(config.exempt_macs().to_vec());
-    initial.start(local_time_of_week()?)?;
+    let mut initial = Controller::new(schedule, firewall, timer)
+        .with_exempt_macs(config.exempt_macs().to_vec())
+        .with_control(config.control.clone());
+    initial.reconcile_at(local_time_of_week()?, unix_now())?;
     let controller = Arc::new(Mutex::new(initial));
     let timer_fd = controller
         .lock()
@@ -40,18 +41,29 @@ fn run(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let web_controller = Arc::clone(&controller);
     let web_path = path.to_owned();
     std::thread::spawn(move || {
-        if let Err(error) = eudormia::serve_web(web_path, config, move |next| {
-            let schedule = next.schedule().map_err(|error| error.to_string())?;
+        if let Err(error) = eudormia::serve_web(web_path, config, move |next, action| {
             let mut controller = web_controller
                 .lock()
                 .map_err(|_| "controller lock poisoned".to_string())?;
-            controller
-                .replace_policy(
-                    schedule,
-                    next.exempt_macs().to_vec(),
-                    local_time_of_week().map_err(|error| error.to_string())?,
-                )
-                .map_err(|error| error.to_string())
+            let now = local_time_of_week().map_err(|error| error.to_string())?;
+            match action {
+                WebAction::Schedule => controller
+                    .replace_policy_at(
+                        next.schedule().map_err(|e| e.to_string())?,
+                        next.exempt_macs().to_vec(),
+                        now,
+                        unix_now(),
+                    )
+                    .map(|_| "Schedule active".into())
+                    .map_err(|e| e.to_string()),
+                WebAction::Pause | WebAction::Stop => controller
+                    .set_control(next.control.clone(), now, unix_now())
+                    .map(|_| "Control state applied".into())
+                    .map_err(|e| e.to_string()),
+                WebAction::Reset => controller
+                    .reset_and_diagnose(now, unix_now())
+                    .map_err(|e| e.to_string()),
+            }
         }) {
             eprintln!("eudormia: web server stopped: {error}");
         }
@@ -80,10 +92,29 @@ fn run(path: &str) -> Result<(), Box<dyn std::error::Error>> {
             }
             if ready.revents & libc::POLLIN != 0 {
                 controller.timer().wait()?;
-                controller.on_timer_fired(local_time_of_week()?)?;
+                let unix_now = unix_now();
+                let expired_pause = matches!(controller.control(), ControlState::PausedUntil(until) if *until <= unix_now);
+                controller.reconcile_at(local_time_of_week()?, unix_now)?;
+                if expired_pause {
+                    let mut persisted = Config::load(path)?;
+                    if matches!(persisted.control, ControlState::PausedUntil(until) if until <= unix_now)
+                    {
+                        persisted.control = ControlState::Active;
+                        persisted.save_atomic(path)?;
+                        eprintln!("eudormia: pause expired; persisted active control state");
+                    }
+                }
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 #[cfg(not(target_os = "linux"))]

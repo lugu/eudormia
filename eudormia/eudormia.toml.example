@@ -3,6 +3,9 @@
 
 # These devices always bypass the schedule and on-demand limits.
 # exempt_macs = ["aa:bb:cc:dd:ee:ff"]
+# Optional: use `pin = "1234"` once; after the next saved change it is
+# persisted as a salted `pin_hash`, never as the PIN itself.
+# pin = "1234"
 
 [[block]]
 days = ["monday", "tuesday", "wednesday", "thursday", "friday"]

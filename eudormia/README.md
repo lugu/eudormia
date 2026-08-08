@@ -29,3 +29,15 @@ document is `{ "blocks": [{ "days": ["monday"], "start": "21:00", "end":
 replaces the TOML file, and immediately reconciles the live firewall and its
 next timer edge. Set `EUDORMIA_LISTEN=127.0.0.1:8080` (or another address) to
 restrict or change the listener.
+
+## PIN and system controls
+
+Set `pin = "1234"` in the initial TOML configuration to require a four-digit
+administrator PIN. It is converted to a salted, iterated SHA-256 verifier on
+the next configuration save; `pin_hash` is the persisted form. Successful
+login issues an HttpOnly, SameSite session cookie and attempts from the same
+address are limited to one per second. Schedule and control APIs require that
+session when a PIN is configured. The UI can pause control for three hours,
+stop it persistently, or reset/debug it. Pause/stop state is stored in TOML;
+reset tears down the dedicated nftables table, reapplies the current policy,
+and returns its diagnostic. All expirations use the existing one-shot timer.

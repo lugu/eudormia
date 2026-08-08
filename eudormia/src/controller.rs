@@ -1,4 +1,5 @@
 use crate::{
+    config::ControlState,
     firewall::Firewall,
     schedule::{Schedule, TimeOfWeek, MINUTES_PER_WEEK},
     timer::OneShotTimer,
@@ -35,6 +36,7 @@ pub struct Controller<F, T> {
     exempt_macs: Vec<String>,
     firewall: F,
     timer: T,
+    control: ControlState,
 }
 
 impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
@@ -44,6 +46,7 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
             exempt_macs: Vec::new(),
             firewall,
             timer,
+            control: ControlState::Active,
         }
     }
     pub fn with_exempt_macs(mut self, exempt_macs: Vec<String>) -> Self {
@@ -52,6 +55,44 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
     }
     pub fn start(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
         self.reconcile(now)
+    }
+    pub fn with_control(mut self, control: ControlState) -> Self {
+        self.control = control;
+        self
+    }
+    pub fn control(&self) -> &ControlState {
+        &self.control
+    }
+    /// Updates a persisted control mode. `unix_now` keeps a paused mode valid
+    /// across restarts; its wake-up still uses the existing one-shot timer.
+    pub fn set_control(
+        &mut self,
+        control: ControlState,
+        now: TimeOfWeek,
+        unix_now: i64,
+    ) -> Result<(), ControllerError> {
+        let previous = std::mem::replace(&mut self.control, control);
+        if let Err(error) = self.reconcile_at(now, unix_now) {
+            self.control = previous;
+            let _ = self.reconcile_at(now, unix_now);
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub fn reconcile_at(&mut self, now: TimeOfWeek, unix_now: i64) -> Result<(), ControllerError> {
+        if matches!(self.control, ControlState::PausedUntil(until) if until <= unix_now) {
+            self.control = ControlState::Active;
+        }
+        self.reconcile_inner(now, unix_now)
+    }
+    pub fn reset_and_diagnose(
+        &mut self,
+        now: TimeOfWeek,
+        unix_now: i64,
+    ) -> Result<String, ControllerError> {
+        self.firewall.teardown()?;
+        self.reconcile_at(now, unix_now)?;
+        Ok(self.firewall.diagnostic()?)
     }
     pub fn on_timer_fired(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
         self.reconcile(now)
@@ -81,12 +122,21 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
         exempt_macs: Vec<String>,
         now: TimeOfWeek,
     ) -> Result<(), ControllerError> {
+        self.replace_policy_at(schedule, exempt_macs, now, i64::MAX)
+    }
+    pub fn replace_policy_at(
+        &mut self,
+        schedule: Schedule,
+        exempt_macs: Vec<String>,
+        now: TimeOfWeek,
+        unix_now: i64,
+    ) -> Result<(), ControllerError> {
         let previous_schedule = std::mem::replace(&mut self.schedule, schedule);
         let previous_macs = std::mem::replace(&mut self.exempt_macs, exempt_macs);
-        if let Err(error) = self.reconcile(now) {
+        if let Err(error) = self.reconcile_at(now, unix_now) {
             self.schedule = previous_schedule;
             self.exempt_macs = previous_macs;
-            let _ = self.reconcile(now);
+            let _ = self.reconcile_at(now, unix_now);
             return Err(error);
         }
         Ok(())
@@ -105,15 +155,32 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
     }
 
     fn reconcile(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
+        self.reconcile_inner(now, i64::MAX)
+    }
+    fn reconcile_inner(&mut self, now: TimeOfWeek, unix_now: i64) -> Result<(), ControllerError> {
+        let suspended = match self.control {
+            ControlState::Stopped => true,
+            ControlState::PausedUntil(until) => until > unix_now,
+            ControlState::Active => false,
+        };
         eprintln!(
             "eudormia: reconcile schedule: blocked={}, exemptions={}, minute_of_week={}",
-            self.schedule.is_blocked(now),
+            self.schedule.is_blocked(now) && !suspended,
             self.exempt_macs.len(),
             now.minute_of_week()
         );
-        self.firewall
-            .set_global_block(self.schedule.is_blocked(now), &self.exempt_macs)?;
-        match self.schedule.minutes_until_change(now) {
+        self.firewall.set_global_block(
+            self.schedule.is_blocked(now) && !suspended,
+            &self.exempt_macs,
+        )?;
+        let next = match self.control {
+            ControlState::PausedUntil(until) if until > unix_now => {
+                Some(((until - unix_now + 59) / 60) as u16)
+            }
+            ControlState::Stopped => None,
+            _ => self.schedule.minutes_until_change(now),
+        };
+        match next {
             Some(delta) => self.timer.arm(TimeOfWeek::from_week_minute(
                 (now.minute_of_week() + delta) % MINUTES_PER_WEEK,
             ))?,
@@ -224,5 +291,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(controller.firewall().exempt_macs(), ["aa:bb:cc:dd:ee:ff"]);
+    }
+    #[test]
+    fn pause_and_stop_override_schedule_without_polling() {
+        let schedule = Schedule::new(&[BlockPeriod {
+            days: vec![Weekday::Monday],
+            start_minute: 0,
+            end_minute: 60,
+        }])
+        .unwrap();
+        let mut controller =
+            Controller::new(schedule, FakeFirewall::default(), FakeTimer::default());
+        let now = TimeOfWeek::new(Weekday::Monday, 0, 0).unwrap();
+        controller
+            .set_control(ControlState::PausedUntil(1_180), now, 100)
+            .unwrap();
+        assert!(!controller.firewall().is_blocked());
+        assert_eq!(
+            controller.timer().deadline(),
+            Some(TimeOfWeek::new(Weekday::Monday, 0, 18).unwrap())
+        );
+        controller
+            .set_control(ControlState::Stopped, now, 100)
+            .unwrap();
+        assert_eq!(controller.timer().deadline(), None);
+    }
+
+    #[test]
+    fn reset_tears_down_then_reconciles_and_reports_diagnostic() {
+        let schedule = Schedule::new(&[BlockPeriod {
+            days: vec![Weekday::Monday],
+            start_minute: 0,
+            end_minute: 60,
+        }])
+        .unwrap();
+        let mut controller =
+            Controller::new(schedule, FakeFirewall::default(), FakeTimer::default());
+        let report = controller
+            .reset_and_diagnose(TimeOfWeek::new(Weekday::Monday, 0, 0).unwrap(), 0)
+            .unwrap();
+        assert_eq!(controller.firewall().teardowns(), 1);
+        assert!(controller.firewall().is_blocked());
+        assert!(report.contains("blocked=true"));
     }
 }

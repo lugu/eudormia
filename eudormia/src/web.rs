@@ -1,160 +1,376 @@
-//! Tiny dependency-light HTTP surface for the embedded schedule editor.
-use crate::Config;
+//! Dependency-free HTTP UI, including optional PIN sessions.
+use crate::{security, Config, ControlState};
 use std::{
+    collections::HashMap,
     env,
+    fs::File,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const UI: &str = r#"<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Eudormia</title><style>body{font:16px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem}input{margin:.2rem}button{padding:.4rem .7rem}fieldset{margin:.6rem 0}#status{min-height:1.5em}</style><h1>Eudormia schedule</h1><p>Each period blocks the selected days; midnight crossings are supported. A blocked device gets five minutes on its first request, then a ten-minute cooldown.</p><main id=blocks></main><fieldset><legend>Always allowed MAC addresses</legend><p>One address per line (for example <code>aa:bb:cc:dd:ee:ff</code>).</p><textarea id=macs rows=4 cols=30></textarea></fieldset><p><button id=add>Add block</button> <button id=save>Save schedule</button></p><p id=status></p><script>const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];const root=document.querySelector('#blocks'),status=document.querySelector('#status'),macs=document.querySelector('#macs');function row(b={days:[],start:'21:00',end:'07:00'}){let f=document.createElement('fieldset');f.innerHTML=days.map(d=>`<label><input type=checkbox value=${d} ${b.days.includes(d)?'checked':''}>${d.slice(0,3)}</label> `).join('')+`<br>From <input type=time class=start value=${b.start}> to <input type=time class=end value=${b.end}> <button class=remove>Remove</button>`;f.querySelector('.remove').onclick=()=>f.remove();root.append(f)}async function load(){let r=await fetch('/api/schedule');if(!r.ok)throw Error('Could not load schedule');let x=await r.json();x.blocks.forEach(row);macs.value=(x.exemptMacs||[]).join('\n')}document.querySelector('#add').onclick=()=>row();document.querySelector('#save').onclick=async()=>{let blocks=[...root.children].map(f=>({days:[...f.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value),start:f.querySelector('.start').value,end:f.querySelector('.end').value})),exemptMacs=macs.value.split(/\s+/).filter(Boolean);let r=await fetch('/api/schedule',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({blocks,exemptMacs})});status.textContent=r.ok?'Saved. The new schedule is active now.':await r.text()};load().catch(e=>status.textContent=e.message)</script>"#;
+const UI: &str = r#"<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Eudormia</title><style>body{font:16px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem}input,button,textarea{margin:.2rem;padding:.35rem}fieldset{margin:.6rem 0}#status{min-height:1.5em}</style><h1>Eudormia</h1><section id=login hidden><p>Enter administrator PIN</p><input id=pin inputmode=numeric maxlength=4 type=password><button onclick=signIn()>Sign in</button></section><section id=app hidden><h2>Schedule</h2><main id=blocks></main><fieldset><legend>Always allowed MAC addresses</legend><textarea id=macs rows=4 cols=30></textarea></fieldset><p><button id=add>Add block</button><button id=save>Save schedule</button></p><h2>System control</h2><p><button onclick=act('pause')>Pause 3 hours</button><button onclick=act('stop')>Stop permanently</button><button onclick=act('reset')>Reset / debug</button><button onclick=logout()>Sign out</button></p></section><p id=status></p><script>const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'],root=document.querySelector('#blocks'),status=document.querySelector('#status'),macs=document.querySelector('#macs');async function api(u,o={}){let r=await fetch(u,o);if(r.status==401){showLogin();throw Error('Sign in required')}if(!r.ok)throw Error(await r.text());return r}function showLogin(){login.hidden=false;app.hidden=true}function row(b={days:[],start:'21:00',end:'07:00'}){let f=document.createElement('fieldset');f.innerHTML=days.map(d=>`<label><input type=checkbox value=${d} ${b.days.includes(d)?'checked':''}>${d.slice(0,3)}</label> `).join('')+`<br>From <input type=time class=start value=${b.start}> to <input type=time class=end value=${b.end}> <button class=remove>Remove</button>`;f.querySelector('.remove').onclick=()=>f.remove();root.append(f)}async function load(){let x=await(await api('/api/schedule')).json();x.blocks.forEach(row);macs.value=(x.exemptMacs||[]).join('\n');app.hidden=false}async function signIn(){try{await api('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pin:pin.value})});login.hidden=true;load()}catch(e){status.textContent=e.message}}async function act(x){try{status.textContent=await(await api('/api/control/'+x,{method:'POST'})).text()}catch(e){status.textContent=e.message}}async function logout(){await fetch('/api/logout',{method:'POST'});showLogin()}add.onclick=()=>row();save.onclick=async()=>{try{let blocks=[...root.children].map(f=>({days:[...f.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value),start:f.querySelector('.start').value,end:f.querySelector('.end').value})),exemptMacs=macs.value.split(/\s+/).filter(Boolean);await api('/api/schedule',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({blocks,exemptMacs})});status.textContent='Saved and active.'}catch(e){status.textContent=e.message}};load().catch(()=>showLogin())</script>"#;
 
-/// Binds the editor to `EUDORMIA_LISTEN` (default `0.0.0.0:8080`) and serves
-/// requests forever. `activate` is invoked only after a payload validates and
-/// has been atomically persisted.
+pub enum WebAction {
+    Schedule,
+    Pause,
+    Stop,
+    Reset,
+}
+struct Auth {
+    pin: Option<String>,
+    sessions: HashMap<String, Instant>,
+    attempts: HashMap<String, Instant>,
+}
+impl Auth {
+    fn new(pin: Option<String>) -> Self {
+        Self {
+            pin,
+            sessions: HashMap::new(),
+            attempts: HashMap::new(),
+        }
+    }
+    fn required(&self) -> bool {
+        self.pin.is_some()
+    }
+    fn allowed(&mut self, headers: &str) -> bool {
+        if !self.required() {
+            return true;
+        };
+        self.sessions
+            .retain(|_, v| v.elapsed() < Duration::from_secs(8 * 3600));
+        cookie(headers, "eudormia_session").is_some_and(|s| self.sessions.contains_key(s))
+    }
+    fn login(&mut self, peer: &str, pin: &str) -> Result<Option<String>, u16> {
+        let now = Instant::now();
+        if self
+            .attempts
+            .get(peer)
+            .is_some_and(|v| now.duration_since(*v) < Duration::from_secs(1))
+        {
+            return Err(429);
+        };
+        self.attempts.insert(peer.into(), now);
+        match &self.pin {
+            None => Ok(None),
+            Some(hash) if security::verify_pin(pin, hash) => {
+                let token = random_token()?;
+                self.sessions.insert(token.clone(), now);
+                Ok(Some(token))
+            }
+            _ => Err(401),
+        }
+    }
+    fn logout(&mut self, headers: &str) {
+        if let Some(token) = cookie(headers, "eudormia_session") {
+            self.sessions.remove(token);
+        }
+    }
+}
+
 pub fn serve(
     config_path: impl AsRef<Path>,
     mut active: Config,
-    mut activate: impl FnMut(&Config) -> Result<(), String>,
+    mut apply: impl FnMut(&Config, WebAction) -> Result<String, String>,
 ) -> io::Result<()> {
     let address = env::var("EUDORMIA_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = TcpListener::bind(&address)?;
+    let mut auth = Auth::new(active.pin_hash.clone());
     eprintln!("eudormia: web interface listening on http://{address}");
     for connection in listener.incoming() {
         match connection {
             Ok(mut stream) => {
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
-                if let Err(error) = handle(
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                if let Err(e) = handle(
                     &mut stream,
                     config_path.as_ref(),
                     &mut active,
-                    &mut activate,
+                    &mut auth,
+                    &mut apply,
                 ) {
                     let _ = respond(
                         &mut stream,
                         500,
                         "text/plain",
-                        &format!("Internal server error: {error}"),
+                        &format!("Internal server error: {e}"),
+                        None,
                     );
                 }
             }
-            Err(error) => eprintln!("eudormia: web accept failed: {error}"),
+            Err(e) => eprintln!("eudormia: web accept failed: {e}"),
         }
     }
     Ok(())
 }
-
 fn handle(
     stream: &mut TcpStream,
     path: &Path,
     active: &mut Config,
-    activate: &mut impl FnMut(&Config) -> Result<(), String>,
+    auth: &mut Auth,
+    apply: &mut impl FnMut(&Config, WebAction) -> Result<String, String>,
 ) -> io::Result<()> {
     let request = read_request(stream)?;
     let (head, body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
-    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
-    match (parts.next(), parts.next()) {
-        (Some("GET"), Some("/")) => {
-            eprintln!("eudormia: web GET /");
-            respond(stream, 200, "text/html; charset=utf-8", UI)
+    let mut p = head.lines().next().unwrap_or("").split_whitespace();
+    let (method, route) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
+    let headers = head.lines().skip(1).collect::<Vec<_>>().join("\n");
+    if method == "GET" && route == "/" {
+        return respond(stream, 200, "text/html; charset=utf-8", UI, None);
+    }
+    if method == "POST" && route == "/api/login" {
+        let pin = json_pin(body).unwrap_or_default();
+        return match auth.login(
+            &stream
+                .peer_addr()
+                .map(|p| p.ip().to_string())
+                .unwrap_or_default(),
+            &pin,
+        ) {
+            Ok(token) => respond(stream, 200, "text/plain", "Signed in", token.as_deref()),
+            Err(s) => respond(
+                stream,
+                s,
+                "text/plain",
+                if s == 429 {
+                    "Try again in one second"
+                } else {
+                    "Invalid PIN"
+                },
+                None,
+            ),
+        };
+    }
+    if method == "POST" && route == "/api/logout" {
+        auth.logout(&headers);
+        return respond_logout(stream);
+    }
+    if route.starts_with("/api/") && !auth.allowed(&headers) {
+        return respond(stream, 401, "text/plain", "Authentication required", None);
+    }
+    if matches!(active.control, ControlState::PausedUntil(until) if until <= unix_now()) {
+        let mut next = active.clone();
+        next.control = ControlState::Active;
+        let result = next
+            .save_atomic(path)
+            .map_err(|error| error.to_string())
+            .and_then(|_| apply(&next, WebAction::Pause));
+        if let Err(error) = result {
+            return respond(
+                stream,
+                500,
+                "text/plain",
+                &format!("Could not expire pause: {error}"),
+                None,
+            );
         }
-        (Some("GET"), Some("/api/schedule")) => {
-            eprintln!("eudormia: web GET /api/schedule");
-            respond(stream, 200, "application/json", &active.to_json())
+        *active = next;
+        eprintln!("eudormia: expired pause persisted and control resumed");
+    }
+    match (method, route) {
+        ("GET", "/api/schedule") => {
+            respond(stream, 200, "application/json", &active.to_json(), None)
         }
-        (Some("PUT"), Some("/api/schedule")) => match Config::from_json(body) {
-            Ok(next) => {
-                eprintln!(
-                    "eudormia: web PUT /api/schedule: {} blocks, {} MAC exemptions",
-                    next.block.len(),
-                    next.exempt_macs.len()
-                );
-                if let Err(error) = next.save_atomic(path) {
-                    return respond(stream, 400, "text/plain", &error.to_string());
-                }
-                if let Err(error) = activate(&next) {
-                    eprintln!("eudormia: schedule activation failed: {error}");
-                    let rollback = active.save_atomic(path);
-                    let detail = match rollback {
-                        Ok(()) => format!("Could not activate schedule: {error}; saved configuration was rolled back"),
-                        Err(rollback) => format!("Could not activate schedule: {error}; rollback also failed: {rollback}"),
-                    };
-                    return respond(stream, 500, "text/plain", &detail);
-                }
-                *active = next;
-                eprintln!("eudormia: schedule activated and persisted");
-                respond(stream, 200, "application/json", &active.to_json())
+        ("PUT", "/api/schedule") => match Config::from_json(body) {
+            Ok(mut next) => {
+                next.pin_hash = active.pin_hash.clone();
+                next.control = active.control.clone();
+                update(path, active, next, WebAction::Schedule, apply, stream)
             }
-            Err(error) => respond(stream, 400, "text/plain", &error.to_string()),
+            Err(e) => respond(stream, 400, "text/plain", &e.to_string(), None),
         },
-        _ => respond(stream, 404, "text/plain", "Not found"),
+        ("GET", "/api/control") => respond(
+            stream,
+            200,
+            "text/plain",
+            &control_text(&active.control),
+            None,
+        ),
+        ("POST", "/api/control/pause") => {
+            let mut next = active.clone();
+            next.control = ControlState::PausedUntil(unix_now() + 3 * 60 * 60);
+            update(path, active, next, WebAction::Pause, apply, stream)
+        }
+        ("POST", "/api/control/stop") => {
+            let mut next = active.clone();
+            next.control = ControlState::Stopped;
+            update(path, active, next, WebAction::Stop, apply, stream)
+        }
+        ("POST", "/api/control/reset") => match apply(active, WebAction::Reset) {
+            Ok(reply) => respond(stream, 200, "text/plain", &reply, None),
+            Err(error) => respond(
+                stream,
+                500,
+                "text/plain",
+                &format!("Reset failed: {error}"),
+                None,
+            ),
+        },
+        _ => respond(stream, 404, "text/plain", "Not found", None),
     }
 }
-
-fn read_request(stream: &mut TcpStream) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    let header_end = loop {
-        let count = stream.read(&mut chunk)?;
-        if count == 0 {
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+fn update(
+    path: &Path,
+    active: &mut Config,
+    next: Config,
+    action: WebAction,
+    apply: &mut impl FnMut(&Config, WebAction) -> Result<String, String>,
+    stream: &mut TcpStream,
+) -> io::Result<()> {
+    if let Err(e) = next.save_atomic(path) {
+        return respond(stream, 400, "text/plain", &e.to_string(), None);
+    }
+    match apply(&next, action) {
+        Ok(reply) => {
+            *active = next;
+            respond(stream, 200, "text/plain", &reply, None)
         }
-        bytes.extend_from_slice(&chunk[..count]);
-        if let Some(position) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-            break position + 4;
+        Err(e) => {
+            let _ = active.save_atomic(path);
+            respond(
+                stream,
+                500,
+                "text/plain",
+                &format!("Could not apply change: {e}; configuration rolled back"),
+                None,
+            )
         }
-        if bytes.len() > 16 * 1024 {
+    }
+}
+fn control_text(c: &ControlState) -> String {
+    match c {
+        ControlState::Active => "Control active".into(),
+        ControlState::Stopped => "Traffic control stopped permanently".into(),
+        ControlState::PausedUntil(u) => format!("Traffic control paused until {u}"),
+    }
+}
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+fn cookie<'a>(h: &'a str, name: &str) -> Option<&'a str> {
+    h.lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .and_then(|(_, v)| {
+            v.split(';')
+                .map(str::trim)
+                .find_map(|v| v.strip_prefix(&format!("{name}=")))
+        })
+}
+fn random_token() -> Result<String, u16> {
+    let mut b = [0u8; 32];
+    File::open("/dev/urandom")
+        .map_err(|_| 500u16)?
+        .read_exact(&mut b)
+        .map_err(|_| 500u16)?;
+    Ok(b.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn json_pin(body: &str) -> Option<String> {
+    body.split_once("\"pin\"")?
+        .1
+        .split_once(':')?
+        .1
+        .trim_start()
+        .strip_prefix('"')?
+        .split_once('"')
+        .map(|v| v.0.to_string())
+}
+fn read_request(s: &mut TcpStream) -> io::Result<String> {
+    let mut b = Vec::new();
+    let mut c = [0; 1024];
+    let end = loop {
+        let n = s.read(&mut c)?;
+        if n == 0 {
+            return Ok(String::from_utf8_lossy(&b).into_owned());
+        }
+        b.extend_from_slice(&c[..n]);
+        if let Some(i) = b.windows(4).position(|v| v == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if b.len() > 16 * 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP headers are too large",
             ));
         }
     };
-    let header = String::from_utf8_lossy(&bytes[..header_end]);
-    let content_length = header
+    let h = String::from_utf8_lossy(&b[..end]);
+    let n = h
         .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length").then_some(value)
+        .find_map(|l| {
+            let (a, v) = l.split_once(':')?;
+            a.eq_ignore_ascii_case("content-length").then_some(v)
         })
-        .and_then(|value| value.trim().parse::<usize>().ok())
+        .and_then(|v| v.trim().parse().ok())
         .unwrap_or(0);
-    if content_length > 64 * 1024 {
+    if n > 64 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "request body is too large",
         ));
     }
-    while bytes.len() < header_end + content_length {
-        let count = stream.read(&mut chunk)?;
-        if count == 0 {
+    while b.len() < end + n {
+        let n = s.read(&mut c)?;
+        if n == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..count]);
+        b.extend_from_slice(&c[..n])
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(&b).into_owned())
 }
-fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) -> io::Result<()> {
+fn respond(
+    s: &mut TcpStream,
+    status: u16,
+    kind: &str,
+    body: &str,
+    token: Option<&str>,
+) -> io::Result<()> {
     let phrase = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
+        429 => "Too Many Requests",
         _ => "Internal Server Error",
     };
-    write!(stream, "HTTP/1.1 {status} {phrase}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    let cookie = token
+        .map(|v| format!("Set-Cookie: eudormia_session={v}; HttpOnly; SameSite=Strict; Path=/\r\n"))
+        .unwrap_or_default();
+    write!(s,"HTTP/1.1 {status} {phrase}\r\nContent-Type: {kind}\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
 }
-
+fn respond_logout(s: &mut TcpStream) -> io::Result<()> {
+    write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: eudormia_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\nContent-Length: 10\r\nConnection: close\r\n\r\nSigned out")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn json_round_trip_and_validation() {
-        let config =
-            Config::from_json(r#"{"blocks":[{"days":["monday"],"start":"21:00","end":"07:00"}]}"#)
-                .unwrap();
-        assert_eq!(Config::from_json(&config.to_json()).unwrap(), config);
-        assert!(
-            Config::from_json(r#"{"blocks":[{"days":[],"start":"21:00","end":"07:00"}]}"#).is_err()
+    fn pin_auth_is_rate_limited_and_sessioned() {
+        let h = security::hash_pin("1234").unwrap();
+        let mut a = Auth::new(Some(h));
+        assert_eq!(a.login("x", "0000"), Err(401));
+        a.attempts.insert("x".into(), Instant::now());
+        assert_eq!(a.login("x", "1234"), Err(429));
+        let mut b = Auth::new(None);
+        assert!(b.allowed(""));
+    }
+    #[test]
+    fn secure_cookie_is_parsed() {
+        assert_eq!(
+            cookie("Cookie: x=1; eudormia_session=abc", "eudormia_session"),
+            Some("abc")
         );
+    }
+    #[test]
+    fn logout_revokes_server_session() {
+        let mut auth = Auth::new(Some(security::hash_pin("1234").unwrap()));
+        let token = auth.login("x", "1234").unwrap().unwrap();
+        let headers = format!("Cookie: eudormia_session={token}");
+        assert!(auth.allowed(&headers));
+        auth.logout(&headers);
+        assert!(!auth.allowed(&headers));
     }
 }

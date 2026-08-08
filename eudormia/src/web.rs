@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-const UI: &str = r#"<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Eudormia</title><style>body{font:16px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem}input{margin:.2rem}button{padding:.4rem .7rem}fieldset{margin:.6rem 0}#status{min-height:1.5em}</style><h1>Eudormia schedule</h1><p>Each period blocks the selected days; midnight crossings are supported.</p><main id=blocks></main><p><button id=add>Add block</button> <button id=save>Save schedule</button></p><p id=status></p><script>const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];const root=document.querySelector('#blocks'),status=document.querySelector('#status');function row(b={days:[],start:'21:00',end:'07:00'}){let f=document.createElement('fieldset');f.innerHTML=days.map(d=>`<label><input type=checkbox value=${d} ${b.days.includes(d)?'checked':''}>${d.slice(0,3)}</label> `).join('')+`<br>From <input type=time class=start value=${b.start}> to <input type=time class=end value=${b.end}> <button class=remove>Remove</button>`;f.querySelector('.remove').onclick=()=>f.remove();root.append(f)}async function load(){let r=await fetch('/api/schedule');if(!r.ok)throw Error('Could not load schedule');(await r.json()).blocks.forEach(row)}document.querySelector('#add').onclick=()=>row();document.querySelector('#save').onclick=async()=>{let blocks=[...root.children].map(f=>({days:[...f.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value),start:f.querySelector('.start').value,end:f.querySelector('.end').value}));let r=await fetch('/api/schedule',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({blocks})});status.textContent=r.ok?'Saved. The new schedule is active now.':await r.text()};load().catch(e=>status.textContent=e.message)</script>"#;
+const UI: &str = r#"<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Eudormia</title><style>body{font:16px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem}input{margin:.2rem}button{padding:.4rem .7rem}fieldset{margin:.6rem 0}#status{min-height:1.5em}</style><h1>Eudormia schedule</h1><p>Each period blocks the selected days; midnight crossings are supported. A blocked device gets five minutes on its first request, then a ten-minute cooldown.</p><main id=blocks></main><fieldset><legend>Always allowed MAC addresses</legend><p>One address per line (for example <code>aa:bb:cc:dd:ee:ff</code>).</p><textarea id=macs rows=4 cols=30></textarea></fieldset><p><button id=add>Add block</button> <button id=save>Save schedule</button></p><p id=status></p><script>const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];const root=document.querySelector('#blocks'),status=document.querySelector('#status'),macs=document.querySelector('#macs');function row(b={days:[],start:'21:00',end:'07:00'}){let f=document.createElement('fieldset');f.innerHTML=days.map(d=>`<label><input type=checkbox value=${d} ${b.days.includes(d)?'checked':''}>${d.slice(0,3)}</label> `).join('')+`<br>From <input type=time class=start value=${b.start}> to <input type=time class=end value=${b.end}> <button class=remove>Remove</button>`;f.querySelector('.remove').onclick=()=>f.remove();root.append(f)}async function load(){let r=await fetch('/api/schedule');if(!r.ok)throw Error('Could not load schedule');let x=await r.json();x.blocks.forEach(row);macs.value=(x.exemptMacs||[]).join('\n')}document.querySelector('#add').onclick=()=>row();document.querySelector('#save').onclick=async()=>{let blocks=[...root.children].map(f=>({days:[...f.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value),start:f.querySelector('.start').value,end:f.querySelector('.end').value})),exemptMacs=macs.value.split(/\s+/).filter(Boolean);let r=await fetch('/api/schedule',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({blocks,exemptMacs})});status.textContent=r.ok?'Saved. The new schedule is active now.':await r.text()};load().catch(e=>status.textContent=e.message)</script>"#;
 
 /// Binds the editor to `EUDORMIA_LISTEN` (default `0.0.0.0:8080`) and serves
 /// requests forever. `activate` is invoked only after a payload validates and
@@ -54,16 +54,26 @@ fn handle(
     let (head, body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
     let mut parts = head.lines().next().unwrap_or("").split_whitespace();
     match (parts.next(), parts.next()) {
-        (Some("GET"), Some("/")) => respond(stream, 200, "text/html; charset=utf-8", UI),
+        (Some("GET"), Some("/")) => {
+            eprintln!("eudormia: web GET /");
+            respond(stream, 200, "text/html; charset=utf-8", UI)
+        }
         (Some("GET"), Some("/api/schedule")) => {
+            eprintln!("eudormia: web GET /api/schedule");
             respond(stream, 200, "application/json", &active.to_json())
         }
         (Some("PUT"), Some("/api/schedule")) => match Config::from_json(body) {
             Ok(next) => {
+                eprintln!(
+                    "eudormia: web PUT /api/schedule: {} blocks, {} MAC exemptions",
+                    next.block.len(),
+                    next.exempt_macs.len()
+                );
                 if let Err(error) = next.save_atomic(path) {
                     return respond(stream, 400, "text/plain", &error.to_string());
                 }
                 if let Err(error) = activate(&next) {
+                    eprintln!("eudormia: schedule activation failed: {error}");
                     let rollback = active.save_atomic(path);
                     let detail = match rollback {
                         Ok(()) => format!("Could not activate schedule: {error}; saved configuration was rolled back"),
@@ -72,6 +82,7 @@ fn handle(
                     return respond(stream, 500, "text/plain", &detail);
                 }
                 *active = next;
+                eprintln!("eudormia: schedule activated and persisted");
                 respond(stream, 200, "application/json", &active.to_json())
             }
             Err(error) => respond(stream, 400, "text/plain", &error.to_string()),

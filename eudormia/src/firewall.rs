@@ -16,7 +16,11 @@ impl std::error::Error for FirewallError {}
 /// Applies the global forwarding policy. Implementations must make this update
 /// atomically so traffic never sees a partially-installed rule set.
 pub trait Firewall {
-    fn set_global_block(&mut self, blocked: bool) -> Result<(), FirewallError>;
+    fn set_global_block(
+        &mut self,
+        blocked: bool,
+        exempt_macs: &[String],
+    ) -> Result<(), FirewallError>;
 }
 
 /// Firewall backend for OpenWrt's nftables stack.
@@ -46,33 +50,51 @@ impl NftablesFirewall {
         }
     }
 
-    fn ruleset(&self, blocked: bool) -> String {
+    fn ruleset(&self, blocked: bool, exempt_macs: &[String]) -> String {
         // Interface names are supplied by the local administrator, but nft
         // strings cannot contain quotes or newlines.  Rejecting them prevents
         // configuration from becoming nft source injection.
         let lan = nft_string(&self.lan_interface).expect("validated before nft invocation");
         let wan = nft_string(&self.wan_interface).expect("validated before nft invocation");
+        let exempt_macs = exempt_macs
+            .iter()
+            .map(|mac| nft_string(mac).expect("validated before nft invocation"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let rule = if blocked {
             format!(
-                "        iifname {lan} oifname {wan} counter drop comment \"eudormia scheduled LAN-to-WAN block\"\n"
+                "        iifname {lan} oifname {wan} ether saddr @exempt_macs counter accept comment \"eudormia MAC exemption\"\n        iifname {lan} oifname {wan} ether saddr @on_demand_active counter accept comment \"eudormia five-minute access\"\n        iifname {lan} oifname {wan} ether saddr @on_demand_cooldown counter drop comment \"eudormia ten-minute cooldown\"\n        iifname {lan} oifname {wan} add @on_demand_active {{ ether saddr timeout 5m }} add @on_demand_cooldown {{ ether saddr timeout 15m }} counter accept comment \"eudormia on-demand access\"\n"
             )
         } else {
             String::new()
         };
         format!(
-            "destroy table inet eudormia\ntable inet eudormia {{\n    chain forward {{\n        type filter hook forward priority filter - 1; policy accept;\n{rule}    }}\n}}\n"
+            "destroy table inet eudormia\ntable inet eudormia {{\n    set exempt_macs {{ type ether_addr; elements = {{ {exempt_macs} }} }}\n    set on_demand_active {{ type ether_addr; flags dynamic,timeout; }}\n    set on_demand_cooldown {{ type ether_addr; flags dynamic,timeout; }}\n    chain forward {{\n        type filter hook forward priority filter - 1; policy accept;\n{rule}    }}\n}}\n"
         )
     }
 }
 
 impl Firewall for NftablesFirewall {
-    fn set_global_block(&mut self, blocked: bool) -> Result<(), FirewallError> {
-        if nft_string(&self.lan_interface).is_none() || nft_string(&self.wan_interface).is_none() {
+    fn set_global_block(
+        &mut self,
+        blocked: bool,
+        exempt_macs: &[String],
+    ) -> Result<(), FirewallError> {
+        if nft_string(&self.lan_interface).is_none()
+            || nft_string(&self.wan_interface).is_none()
+            || exempt_macs
+                .iter()
+                .any(|mac| !crate::config::is_mac_address(mac))
+        {
             return Err(FirewallError(
                 "interface names may not contain quotes, backslashes, or newlines".into(),
             ));
         }
-        let ruleset = self.ruleset(blocked);
+        let ruleset = self.ruleset(blocked, exempt_macs);
+        eprintln!(
+            "eudormia: applying nftables policy: blocked={blocked}, exemptions={}",
+            exempt_macs.len()
+        );
         let mut child = Command::new(&self.nft_path)
             .args(["-f", "-"])
             .stdin(Stdio::piped())
@@ -90,6 +112,7 @@ impl Firewall for NftablesFirewall {
             .wait_with_output()
             .map_err(|error| FirewallError(format!("could not wait for nft: {error}")))?;
         if output.status.success() {
+            eprintln!("eudormia: nftables policy applied successfully");
             Ok(())
         } else {
             Err(FirewallError(format!(
@@ -110,6 +133,7 @@ pub struct FakeFirewall {
     blocked: bool,
     transitions: Vec<bool>,
     fail_next: Option<String>,
+    exempt_macs: Vec<String>,
 }
 
 impl FakeFirewall {
@@ -122,14 +146,22 @@ impl FakeFirewall {
     pub fn fail_next(&mut self, message: impl Into<String>) {
         self.fail_next = Some(message.into());
     }
+    pub fn exempt_macs(&self) -> &[String] {
+        &self.exempt_macs
+    }
 }
 
 impl Firewall for FakeFirewall {
-    fn set_global_block(&mut self, blocked: bool) -> Result<(), FirewallError> {
+    fn set_global_block(
+        &mut self,
+        blocked: bool,
+        exempt_macs: &[String],
+    ) -> Result<(), FirewallError> {
         if let Some(message) = self.fail_next.take() {
             return Err(FirewallError(message));
         }
         self.blocked = blocked;
+        self.exempt_macs = exempt_macs.to_vec();
         self.transitions.push(blocked);
         Ok(())
     }
@@ -147,16 +179,20 @@ mod tests {
 
     #[test]
     fn blocked_ruleset_is_a_dedicated_lan_to_wan_rule() {
-        let rules = NftablesFirewall::new("br-lan", "pppoe-wan").ruleset(true);
+        let rules = NftablesFirewall::new("br-lan", "pppoe-wan")
+            .ruleset(true, &["aa:bb:cc:dd:ee:ff".into()]);
         assert!(rules.contains("destroy table inet eudormia"));
         assert!(rules.contains("table inet eudormia"));
         assert!(rules.contains("iifname \"br-lan\" oifname \"pppoe-wan\""));
         assert!(rules.contains("priority filter - 1"));
+        assert!(rules.contains("ether saddr @exempt_macs"));
+        assert!(rules.contains("timeout 5m"));
+        assert!(rules.contains("timeout 15m"));
     }
 
     #[test]
     fn allowed_ruleset_keeps_the_dedicated_hook_without_a_drop_rule() {
-        let rules = NftablesFirewall::openwrt().ruleset(false);
+        let rules = NftablesFirewall::openwrt().ruleset(false, &[]);
         assert!(rules.contains("chain forward"));
         assert!(!rules.contains(" drop comment"));
     }
@@ -164,5 +200,16 @@ mod tests {
     #[test]
     fn rejects_unsafe_interface_names() {
         assert!(nft_string("wan\"; flush ruleset").is_none());
+    }
+
+    #[test]
+    fn one_off_sets_allow_packet_path_updates() {
+        let rules = NftablesFirewall::openwrt().ruleset(true, &[]);
+        assert!(rules.contains("set on_demand_active { type ether_addr; flags dynamic,timeout; }"));
+        assert!(
+            rules.contains("set on_demand_cooldown { type ether_addr; flags dynamic,timeout; }")
+        );
+        assert!(rules.contains("timeout 5m"));
+        assert!(rules.contains("timeout 15m"));
     }
 }

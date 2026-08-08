@@ -1,6 +1,9 @@
 # All named periods block every LAN client from forwarding to the WAN.
 # Times use 24-hour local time. An end before its start continues into next day.
 
+# These devices always bypass the schedule and on-demand limits.
+# exempt_macs = ["aa:bb:cc:dd:ee:ff"]
+
 [[block]]
 days = ["monday", "tuesday", "wednesday", "thursday", "friday"]
 start = "21:00"

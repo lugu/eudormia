@@ -28,7 +28,8 @@ fn run(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let timer = LinuxTimer::new()?;
     let interfaces = Interfaces::detect()?;
     let firewall = NftablesFirewall::new(interfaces.lan, interfaces.wan);
-    let mut initial = Controller::new(schedule, firewall, timer);
+    let mut initial =
+        Controller::new(schedule, firewall, timer).with_exempt_macs(config.exempt_macs().to_vec());
     initial.start(local_time_of_week()?)?;
     let controller = Arc::new(Mutex::new(initial));
     let timer_fd = controller
@@ -45,8 +46,9 @@ fn run(path: &str) -> Result<(), Box<dyn std::error::Error>> {
                 .lock()
                 .map_err(|_| "controller lock poisoned".to_string())?;
             controller
-                .replace_schedule(
+                .replace_policy(
                     schedule,
+                    next.exempt_macs().to_vec(),
                     local_time_of_week().map_err(|error| error.to_string())?,
                 )
                 .map_err(|error| error.to_string())

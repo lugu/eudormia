@@ -7,6 +7,9 @@ use std::{
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Config {
     pub block: Vec<ConfigBlock>,
+    /// Devices which always bypass scheduled and on-demand restrictions.
+    /// Values are stored in canonical lower-case `aa:bb:cc:dd:ee:ff` form.
+    pub exempt_macs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,6 +21,7 @@ pub struct ConfigBlock {
 
 struct JsonSchedule {
     blocks: Vec<JsonBlock>,
+    exempt_macs: Vec<String>,
 }
 struct JsonBlock {
     days: Vec<String>,
@@ -42,6 +46,10 @@ pub enum ConfigError {
         field: &'static str,
         value: String,
     },
+    Mac {
+        index: usize,
+        value: String,
+    },
 }
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,6 +65,10 @@ impl fmt::Display for ConfigError {
             } => write!(
                 f,
                 "block {index}: invalid {field} time {value:?}; expected HH:MM"
+            ),
+            Self::Mac { index, value } => write!(
+                f,
+                "exempt MAC {index}: invalid address {value:?}; expected aa:bb:cc:dd:ee:ff"
             ),
         }
     }
@@ -91,6 +103,16 @@ impl Config {
     }
     pub fn to_toml(&self) -> String {
         let mut output = String::new();
+        if !self.exempt_macs.is_empty() {
+            output.push_str("exempt_macs = [");
+            for (index, mac) in self.exempt_macs.iter().enumerate() {
+                if index != 0 {
+                    output.push_str(", ");
+                }
+                output.push_str(&format!("{mac:?}"));
+            }
+            output.push_str("]\n\n");
+        }
         for block in &self.block {
             output.push_str("[[block]]\n");
             output.push_str("days = [");
@@ -129,7 +151,11 @@ impl Config {
                 end: block.end,
             });
         }
-        let config = Self { block: blocks };
+        let config = Self {
+            block: blocks,
+            exempt_macs: json.exempt_macs,
+        };
+        config.validate_macs()?;
         config.schedule()?;
         Ok(config)
     }
@@ -151,6 +177,13 @@ impl Config {
             output.push_str(",\"end\":");
             output.push_str(&json_string(&block.end));
             output.push('}');
+        }
+        output.push_str("],\"exemptMacs\":[");
+        for (index, mac) in self.exempt_macs.iter().enumerate() {
+            if index != 0 {
+                output.push(',');
+            }
+            output.push_str(&json_string(mac));
         }
         output.push_str("]}");
         output
@@ -175,12 +208,16 @@ impl Config {
                 });
                 continue;
             }
-            let block = active
-                .as_mut()
-                .ok_or_else(|| syntax(number + 1, "properties must appear inside [[block]]"))?;
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| syntax(number + 1, "expected key = value"))?;
+            if key.trim() == "exempt_macs" && active.is_none() {
+                config.exempt_macs = parse_strings(value.trim(), number + 1)?;
+                continue;
+            }
+            let block = active
+                .as_mut()
+                .ok_or_else(|| syntax(number + 1, "properties must appear inside [[block]]"))?;
             match key.trim() {
                 "days" => block.days = parse_days(value.trim(), number + 1)?,
                 "start" => block.start = parse_string(value.trim(), number + 1)?,
@@ -193,9 +230,11 @@ impl Config {
                 .block
                 .push(require_block(block, input.lines().count())?);
         }
+        config.validate_macs()?;
         Ok(config)
     }
     pub fn schedule(&self) -> Result<Schedule, ConfigError> {
+        self.validate_macs()?;
         let mut periods = Vec::with_capacity(self.block.len());
         for (index, block) in self.block.iter().enumerate() {
             let start_minute = parse_time(&block.start).ok_or_else(|| ConfigError::Time {
@@ -215,6 +254,20 @@ impl Config {
             });
         }
         Schedule::new(&periods).map_err(|source| ConfigError::Schedule { index: 0, source })
+    }
+    pub fn exempt_macs(&self) -> &[String] {
+        &self.exempt_macs
+    }
+    fn validate_macs(&self) -> Result<(), ConfigError> {
+        for (index, mac) in self.exempt_macs.iter().enumerate() {
+            if !is_mac_address(mac) {
+                return Err(ConfigError::Mac {
+                    index,
+                    value: mac.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 fn syntax(line: usize, message: impl Into<String>) -> ConfigError {
@@ -237,6 +290,14 @@ fn parse_string(value: &str, line: usize) -> Result<String, ConfigError> {
         .ok_or_else(|| syntax(line, "expected a quoted string"))
 }
 fn parse_days(value: &str, line: usize) -> Result<Vec<Weekday>, ConfigError> {
+    parse_strings(value, line)?
+        .into_iter()
+        .map(|name| {
+            Weekday::parse(&name).ok_or_else(|| syntax(line, format!("unknown weekday {name:?}")))
+        })
+        .collect()
+}
+fn parse_strings(value: &str, line: usize) -> Result<Vec<String>, ConfigError> {
     let inner = value
         .strip_prefix('[')
         .and_then(|v| v.strip_suffix(']'))
@@ -244,11 +305,14 @@ fn parse_days(value: &str, line: usize) -> Result<Vec<Weekday>, ConfigError> {
     inner
         .split(',')
         .filter(|s| !s.trim().is_empty())
-        .map(|day| {
-            let name = parse_string(day.trim(), line)?;
-            Weekday::parse(&name).ok_or_else(|| syntax(line, format!("unknown weekday {name:?}")))
-        })
+        .map(|value| parse_string(value.trim(), line))
         .collect()
+}
+pub(crate) fn is_mac_address(value: &str) -> bool {
+    value.len() == 17
+        && value
+            .split(':')
+            .all(|part| part.len() == 2 && part.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 fn parse_time(value: &str) -> Option<u16> {
     let (hours, minutes) = value.split_once(':')?;
@@ -271,30 +335,52 @@ fn parse_json_schedule(input: &str) -> Result<JsonSchedule, ConfigError> {
         input: input.as_bytes(),
         at: 0,
     };
-    parser.byte(b'{')?;
-    parser.ws();
-    if parser.string()? != "blocks" {
-        return Err(parser.error("expected blocks property"));
-    }
-    parser.byte(b':')?;
-    parser.byte(b'[')?;
     let mut blocks = Vec::new();
-    parser.ws();
-    if !parser.consume(b']') {
-        loop {
-            blocks.push(parser.block()?);
-            if parser.consume(b']') {
-                break;
-            }
-            parser.byte(b',')?;
+    let mut exempt_macs = Vec::new();
+    let mut seen_blocks = false;
+    parser.byte(b'{')?;
+    loop {
+        if parser.consume(b'}') {
+            break;
         }
+        let key = parser.string()?;
+        parser.byte(b':')?;
+        match key.as_str() {
+            "blocks" => {
+                if seen_blocks {
+                    return Err(parser.error("duplicate blocks property"));
+                }
+                seen_blocks = true;
+                parser.byte(b'[')?;
+                if !parser.consume(b']') {
+                    loop {
+                        blocks.push(parser.block()?);
+                        if parser.consume(b']') {
+                            break;
+                        }
+                        parser.byte(b',')?;
+                    }
+                }
+            }
+            "exemptMacs" => exempt_macs = parser.string_array()?,
+            _ => return Err(parser.error("unknown schedule property")),
+        }
+        if parser.consume(b'}') {
+            break;
+        }
+        parser.byte(b',')?;
     }
-    parser.byte(b'}')?;
+    if !seen_blocks {
+        return Err(parser.error("missing blocks property"));
+    }
     parser.ws();
     if parser.at != parser.input.len() {
         return Err(parser.error("trailing JSON data"));
     }
-    Ok(JsonSchedule { blocks })
+    Ok(JsonSchedule {
+        blocks,
+        exempt_macs,
+    })
 }
 
 struct JsonParser<'a> {
@@ -302,6 +388,20 @@ struct JsonParser<'a> {
     at: usize,
 }
 impl JsonParser<'_> {
+    fn string_array(&mut self) -> Result<Vec<String>, ConfigError> {
+        self.byte(b'[')?;
+        let mut values = Vec::new();
+        if !self.consume(b']') {
+            loop {
+                values.push(self.string()?);
+                if self.consume(b']') {
+                    break;
+                }
+                self.byte(b',')?;
+            }
+        }
+        Ok(values)
+    }
     fn ws(&mut self) {
         while self.input.get(self.at).is_some_and(u8::is_ascii_whitespace) {
             self.at += 1;
@@ -442,5 +542,16 @@ mod tests {
         config.save_atomic(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn validates_and_round_trips_mac_exemptions() {
+        let config = Config::parse(
+            "exempt_macs = [\"aa:bb:cc:dd:ee:ff\"]\n\n[[block]]\ndays = [\"monday\"]\nstart = \"09:00\"\nend = \"10:00\"",
+        )
+        .unwrap();
+        assert_eq!(config.exempt_macs(), ["aa:bb:cc:dd:ee:ff"]);
+        assert_eq!(Config::from_json(&config.to_json()).unwrap(), config);
+        assert!(Config::parse("exempt_macs = [\"not-a-mac\"]").is_err());
     }
 }

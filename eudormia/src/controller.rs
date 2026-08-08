@@ -32,6 +32,7 @@ impl From<crate::timer::TimerError> for ControllerError {
 /// Couples schedule evaluation to firewall changes and a single next transition.
 pub struct Controller<F, T> {
     schedule: Schedule,
+    exempt_macs: Vec<String>,
     firewall: F,
     timer: T,
 }
@@ -40,9 +41,14 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
     pub fn new(schedule: Schedule, firewall: F, timer: T) -> Self {
         Self {
             schedule,
+            exempt_macs: Vec::new(),
             firewall,
             timer,
         }
+    }
+    pub fn with_exempt_macs(mut self, exempt_macs: Vec<String>) -> Self {
+        self.exempt_macs = exempt_macs;
+        self
     }
     pub fn start(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
         self.reconcile(now)
@@ -67,6 +73,24 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
         }
         Ok(())
     }
+    /// Replaces both schedule and MAC exemptions atomically from the caller's
+    /// perspective, restoring the previous policy if application fails.
+    pub fn replace_policy(
+        &mut self,
+        schedule: Schedule,
+        exempt_macs: Vec<String>,
+        now: TimeOfWeek,
+    ) -> Result<(), ControllerError> {
+        let previous_schedule = std::mem::replace(&mut self.schedule, schedule);
+        let previous_macs = std::mem::replace(&mut self.exempt_macs, exempt_macs);
+        if let Err(error) = self.reconcile(now) {
+            self.schedule = previous_schedule;
+            self.exempt_macs = previous_macs;
+            let _ = self.reconcile(now);
+            return Err(error);
+        }
+        Ok(())
+    }
     pub fn firewall(&self) -> &F {
         &self.firewall
     }
@@ -81,8 +105,14 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
     }
 
     fn reconcile(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
+        eprintln!(
+            "eudormia: reconcile schedule: blocked={}, exemptions={}, minute_of_week={}",
+            self.schedule.is_blocked(now),
+            self.exempt_macs.len(),
+            now.minute_of_week()
+        );
         self.firewall
-            .set_global_block(self.schedule.is_blocked(now))?;
+            .set_global_block(self.schedule.is_blocked(now), &self.exempt_macs)?;
         match self.schedule.minutes_until_change(now) {
             Some(delta) => self.timer.arm(TimeOfWeek::from_week_minute(
                 (now.minute_of_week() + delta) % MINUTES_PER_WEEK,
@@ -177,5 +207,22 @@ mod tests {
             )
             .is_err());
         assert!(!controller.firewall().is_blocked());
+    }
+
+    #[test]
+    fn policy_replacement_applies_mac_exemptions() {
+        let mut controller = Controller::new(
+            Schedule::default(),
+            FakeFirewall::default(),
+            FakeTimer::default(),
+        );
+        controller
+            .replace_policy(
+                Schedule::default(),
+                vec!["aa:bb:cc:dd:ee:ff".into()],
+                TimeOfWeek::new(Weekday::Monday, 9, 30).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(controller.firewall().exempt_macs(), ["aa:bb:cc:dd:ee:ff"]);
     }
 }

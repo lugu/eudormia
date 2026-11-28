@@ -1,7 +1,7 @@
 use crate::{
     config::ControlState,
     firewall::Firewall,
-    schedule::{Schedule, TimeOfWeek, MINUTES_PER_WEEK},
+    schedule::{Schedule, SchedulePhase, TimeOfWeek, MINUTES_PER_WEEK},
     timer::OneShotTimer,
 };
 
@@ -163,16 +163,17 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
             ControlState::PausedUntil(until) => until > unix_now,
             ControlState::Active => false,
         };
+        let phase = if suspended {
+            SchedulePhase::Normal
+        } else {
+            self.schedule.phase(now)
+        };
         eprintln!(
-            "eudormia: reconcile schedule: blocked={}, exemptions={}, minute_of_week={}",
-            self.schedule.is_blocked(now) && !suspended,
+            "eudormia: reconcile schedule: phase={phase:?}, exemptions={}, minute_of_week={}",
             self.exempt_macs.len(),
             now.minute_of_week()
         );
-        self.firewall.set_global_block(
-            self.schedule.is_blocked(now) && !suspended,
-            &self.exempt_macs,
-        )?;
+        self.firewall.apply_phase(phase, &self.exempt_macs)?;
         let next = match self.control {
             ControlState::PausedUntil(until) if until > unix_now => {
                 Some(((until - unix_now + 59) / 60) as u16)
@@ -205,6 +206,7 @@ mod tests {
             days: vec![Weekday::Monday],
             start_minute: 9 * 60,
             end_minute: 10 * 60,
+            wind_down_minutes: 0,
         }])
         .unwrap();
         let mut controller =
@@ -228,6 +230,45 @@ mod tests {
     }
 
     #[test]
+    fn wind_down_steps_arm_one_timer_edge_per_step() {
+        let schedule = Schedule::new(&[BlockPeriod {
+            days: vec![Weekday::Monday],
+            start_minute: 21 * 60,
+            end_minute: 7 * 60,
+            wind_down_minutes: 40,
+        }])
+        .unwrap();
+        let mut controller =
+            Controller::new(schedule, FakeFirewall::default(), FakeTimer::default());
+        controller
+            .start(TimeOfWeek::new(Weekday::Monday, 20, 0).unwrap())
+            .unwrap();
+        assert_eq!(controller.firewall().phase(), SchedulePhase::Normal);
+        assert_eq!(
+            controller.timer().deadline(),
+            Some(TimeOfWeek::new(Weekday::Monday, 20, 20).unwrap())
+        );
+
+        controller
+            .on_timer_fired(TimeOfWeek::new(Weekday::Monday, 20, 20).unwrap())
+            .unwrap();
+        assert_eq!(
+            controller.firewall().phase(),
+            SchedulePhase::WindDown { step: 1 }
+        );
+        assert_eq!(
+            controller.timer().deadline(),
+            Some(TimeOfWeek::new(Weekday::Monday, 20, 30).unwrap())
+        );
+
+        controller
+            .on_timer_fired(TimeOfWeek::new(Weekday::Monday, 21, 0).unwrap())
+            .unwrap();
+        assert_eq!(controller.firewall().phase(), SchedulePhase::Rest);
+        assert!(controller.firewall().is_blocked());
+    }
+
+    #[test]
     fn replacing_schedule_reconciles_immediately() {
         let mut controller = Controller::new(
             Schedule::default(),
@@ -241,6 +282,7 @@ mod tests {
             days: vec![Weekday::Monday],
             start_minute: 9 * 60,
             end_minute: 10 * 60,
+            wind_down_minutes: 0,
         }])
         .unwrap();
         controller
@@ -264,6 +306,7 @@ mod tests {
             days: vec![Weekday::Monday],
             start_minute: 9 * 60,
             end_minute: 10 * 60,
+            wind_down_minutes: 0,
         }])
         .unwrap();
         let mut controller = Controller::new(Schedule::default(), FakeFirewall::default(), timer);
@@ -298,6 +341,7 @@ mod tests {
             days: vec![Weekday::Monday],
             start_minute: 0,
             end_minute: 60,
+            wind_down_minutes: 0,
         }])
         .unwrap();
         let mut controller =
@@ -323,6 +367,7 @@ mod tests {
             days: vec![Weekday::Monday],
             start_minute: 0,
             end_minute: 60,
+            wind_down_minutes: 0,
         }])
         .unwrap();
         let mut controller =

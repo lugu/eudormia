@@ -32,6 +32,7 @@ pub struct ConfigBlock {
     pub days: Vec<Weekday>,
     pub start: String,
     pub end: String,
+    pub wind_down_minutes: u16,
 }
 
 struct JsonSchedule {
@@ -42,6 +43,7 @@ struct JsonBlock {
     days: Vec<String>,
     start: String,
     end: String,
+    wind_down_minutes: u16,
 }
 
 #[derive(Debug)]
@@ -157,10 +159,14 @@ impl Config {
                 output.push('"');
             }
             output.push_str("]\n");
-            output.push_str(&format!(
-                "start = {:?}\nend = {:?}\n\n",
-                block.start, block.end
-            ));
+            output.push_str(&format!("start = {:?}\nend = {:?}\n", block.start, block.end));
+            if block.wind_down_minutes > 0 {
+                output.push_str(&format!(
+                    "wind_down_minutes = {}\n",
+                    block.wind_down_minutes
+                ));
+            }
+            output.push('\n');
         }
         output
     }
@@ -181,6 +187,7 @@ impl Config {
                 days,
                 start: block.start,
                 end: block.end,
+                wind_down_minutes: block.wind_down_minutes,
             });
         }
         let config = Self {
@@ -210,6 +217,9 @@ impl Config {
             output.push_str(&json_string(&block.start));
             output.push_str(",\"end\":");
             output.push_str(&json_string(&block.end));
+            if block.wind_down_minutes > 0 {
+                output.push_str(&format!(",\"windDownMinutes\":{}", block.wind_down_minutes));
+            }
             output.push('}');
         }
         output.push_str("],\"exemptMacs\":[");
@@ -239,6 +249,7 @@ impl Config {
                     days: vec![],
                     start: String::new(),
                     end: String::new(),
+                    wind_down_minutes: 0,
                 });
                 continue;
             }
@@ -296,6 +307,11 @@ impl Config {
                 "days" => block.days = parse_days(value.trim(), number + 1)?,
                 "start" => block.start = parse_string(value.trim(), number + 1)?,
                 "end" => block.end = parse_string(value.trim(), number + 1)?,
+                "wind_down_minutes" => {
+                    block.wind_down_minutes = value.trim().parse().map_err(|_| {
+                        syntax(number + 1, "wind_down_minutes must be a non-negative integer")
+                    })?;
+                }
                 other => return Err(syntax(number + 1, format!("unknown key {other:?}"))),
             }
         }
@@ -325,6 +341,7 @@ impl Config {
                 days: block.days.clone(),
                 start_minute,
                 end_minute,
+                wind_down_minutes: block.wind_down_minutes,
             });
         }
         Schedule::new(&periods).map_err(|source| ConfigError::Schedule { index: 0, source })
@@ -561,11 +578,30 @@ impl JsonParser<'_> {
         }
         Err(self.error("unterminated string"))
     }
+    fn u16_value(&mut self) -> Result<u16, ConfigError> {
+        self.ws();
+        let start = self.at;
+        while self
+            .input
+            .get(self.at)
+            .is_some_and(u8::is_ascii_digit)
+        {
+            self.at += 1;
+        }
+        if self.at == start {
+            return Err(self.error("expected non-negative integer"));
+        }
+        std::str::from_utf8(&self.input[start..self.at])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| self.error("integer out of range"))
+    }
     fn block(&mut self) -> Result<JsonBlock, ConfigError> {
         self.byte(b'{')?;
         let mut days = None;
         let mut start = None;
         let mut end = None;
+        let mut wind_down_minutes = 0;
         loop {
             self.ws();
             if self.consume(b'}') {
@@ -590,6 +626,7 @@ impl JsonParser<'_> {
                 }
                 "start" => start = Some(self.string()?),
                 "end" => end = Some(self.string()?),
+                "windDownMinutes" => wind_down_minutes = self.u16_value()?,
                 _ => return Err(self.error("unknown block property")),
             }
             if self.consume(b'}') {
@@ -601,6 +638,7 @@ impl JsonParser<'_> {
             days: days.ok_or_else(|| self.error("block is missing days"))?,
             start: start.ok_or_else(|| self.error("block is missing start"))?,
             end: end.ok_or_else(|| self.error("block is missing end"))?,
+            wind_down_minutes,
         })
     }
 }
@@ -658,5 +696,15 @@ mod tests {
         assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);
         let paused = Config::parse("pause_until = 12345").unwrap();
         assert_eq!(paused.control, ControlState::PausedUntil(12345));
+    }
+    #[test]
+    fn parses_and_round_trips_optional_wind_down_minutes() {
+        let config = Config::parse(
+            "[[block]]\ndays = [\"monday\"]\nstart = \"21:00\"\nend = \"07:00\"\nwind_down_minutes = 45",
+        )
+        .unwrap();
+        assert_eq!(config.block[0].wind_down_minutes, 45);
+        assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);
+        assert_eq!(Config::from_json(&config.to_json()).unwrap(), config);
     }
 }

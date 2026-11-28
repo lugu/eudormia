@@ -9,6 +9,7 @@ pub mod firewall;
 pub mod network;
 pub mod schedule;
 pub mod security;
+pub mod shaper;
 pub mod timer;
 pub mod web;
 
@@ -16,7 +17,11 @@ pub use config::{Config, ConfigError, ControlState};
 pub use controller::{Controller, ControllerError};
 pub use firewall::{FakeFirewall, Firewall, FirewallError, NftablesFirewall};
 pub use network::{Interfaces, NetworkError};
-pub use schedule::{Schedule, ScheduleError, TimeOfWeek, Weekday};
+pub use schedule::{Schedule, ScheduleError, SchedulePhase, TimeOfWeek, Weekday, WIND_DOWN_STEPS};
+pub use shaper::{
+    FakeShaper, LatencyStep, LinuxTcShaper, ShaperCapabilities, ShaperError, TrafficShaper,
+    NETEM_PACKET_LIMIT,
+};
 #[cfg(target_os = "linux")]
 pub use timer::{local_time_of_week, LinuxTimer};
 pub use timer::{FakeTimer, OneShotTimer, TimerError};

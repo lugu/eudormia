@@ -11,3 +11,6 @@
 days = ["monday", "tuesday", "wednesday", "thursday", "friday"]
 start = "21:00"
 end = "07:00"
+# Optional: progressive latency Wind-Down window in minutes before `start`.
+# Omit or set to 0 for Rest-only mode.
+# wind_down_minutes = 45

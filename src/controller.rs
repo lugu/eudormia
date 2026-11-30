@@ -1,9 +1,45 @@
 use crate::{
     config::ControlState,
     firewall::Firewall,
-    schedule::{Schedule, SchedulePhase, TimeOfWeek, MINUTES_PER_WEEK},
+    schedule::{Schedule, SchedulePhase, TimeOfWeek, MINUTES_PER_WEEK, WIND_DOWN_STEPS},
     timer::OneShotTimer,
 };
+
+/// Snapshot of live controller phase, traffic shaper mode, and OpenWrt warnings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveStatus {
+    pub phase: String,
+    pub shaper: String,
+    pub flow_offloading_warning: bool,
+}
+
+impl LiveStatus {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"phase\":{},\"shaper\":{},\"flowOffloadingWarning\":{}}}",
+            json_quote(&self.phase),
+            json_quote(&self.shaper),
+            self.flow_offloading_warning
+        )
+    }
+}
+
+fn json_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 #[derive(Debug)]
 pub enum ControllerError {
@@ -37,6 +73,7 @@ pub struct Controller<F, T> {
     firewall: F,
     timer: T,
     control: ControlState,
+    flow_offloading_warning: bool,
 }
 
 impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
@@ -47,10 +84,15 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
             firewall,
             timer,
             control: ControlState::Active,
+            flow_offloading_warning: false,
         }
     }
     pub fn with_exempt_macs(mut self, exempt_macs: Vec<String>) -> Self {
         self.exempt_macs = exempt_macs;
+        self
+    }
+    pub fn with_flow_offloading_warning(mut self, warning: bool) -> Self {
+        self.flow_offloading_warning = warning;
         self
     }
     pub fn start(&mut self, now: TimeOfWeek) -> Result<(), ControllerError> {
@@ -62,6 +104,30 @@ impl<F: Firewall, T: OneShotTimer> Controller<F, T> {
     }
     pub fn control(&self) -> &ControlState {
         &self.control
+    }
+    /// Returns the current live phase, traffic shaper mode, and OpenWrt warnings.
+    pub fn status(&self, now: TimeOfWeek, unix_now: i64) -> LiveStatus {
+        let phase = match self.control {
+            ControlState::Stopped => "Stopped".into(),
+            ControlState::PausedUntil(until) if until > unix_now => "Paused".into(),
+            _ => match self.schedule.phase(now) {
+                SchedulePhase::Normal => "Normal".into(),
+                SchedulePhase::WindDown { step } => {
+                    format!("Wind-Down (Step {step}/{WIND_DOWN_STEPS})")
+                }
+                SchedulePhase::Rest => "Rest".into(),
+            },
+        };
+        let shaper = if self.firewall.shaper_available() {
+            "active".into()
+        } else {
+            "Rest-only fallback".into()
+        };
+        LiveStatus {
+            phase,
+            shaper,
+            flow_offloading_warning: self.flow_offloading_warning,
+        }
     }
     /// Updates a persisted control mode. `unix_now` keeps a paused mode valid
     /// across restarts; its wake-up still uses the existing one-shot timer.
@@ -378,5 +444,62 @@ mod tests {
         assert_eq!(controller.firewall().teardowns(), 1);
         assert!(controller.firewall().is_blocked());
         assert!(report.contains("blocked=true"));
+    }
+
+    #[test]
+    fn live_status_reports_phase_shaper_and_flow_offloading_warning() {
+        let schedule = Schedule::new(&[BlockPeriod {
+            days: vec![Weekday::Monday],
+            start_minute: 21 * 60,
+            end_minute: 7 * 60,
+            wind_down_minutes: 40,
+        }])
+        .unwrap();
+        let mut controller = Controller::new(
+            schedule,
+            FakeFirewall::default().with_shaper_available(true),
+            FakeTimer::default(),
+        )
+        .with_flow_offloading_warning(true);
+
+        let normal = controller.status(TimeOfWeek::new(Weekday::Monday, 20, 0).unwrap(), 100);
+        assert_eq!(
+            normal.to_json(),
+            r#"{"phase":"Normal","shaper":"active","flowOffloadingWarning":true}"#
+        );
+
+        let wind_down = controller.status(TimeOfWeek::new(Weekday::Monday, 20, 35).unwrap(), 100);
+        assert_eq!(
+            wind_down.to_json(),
+            r#"{"phase":"Wind-Down (Step 2/4)","shaper":"active","flowOffloadingWarning":true}"#
+        );
+
+        let rest = controller.status(TimeOfWeek::new(Weekday::Monday, 21, 0).unwrap(), 100);
+        assert_eq!(
+            rest.to_json(),
+            r#"{"phase":"Rest","shaper":"active","flowOffloadingWarning":true}"#
+        );
+
+        controller
+            .set_control(
+                ControlState::PausedUntil(500),
+                TimeOfWeek::new(Weekday::Monday, 21, 0).unwrap(),
+                100,
+            )
+            .unwrap();
+        let paused = controller.status(TimeOfWeek::new(Weekday::Monday, 21, 0).unwrap(), 100);
+        assert_eq!(paused.phase, "Paused");
+
+        let fallback_controller = Controller::new(
+            Schedule::default(),
+            FakeFirewall::default().with_shaper_available(false),
+            FakeTimer::default(),
+        );
+        let fallback =
+            fallback_controller.status(TimeOfWeek::new(Weekday::Monday, 12, 0).unwrap(), 100);
+        assert_eq!(
+            fallback.to_json(),
+            r#"{"phase":"Normal","shaper":"Rest-only fallback","flowOffloadingWarning":false}"#
+        );
     }
 }

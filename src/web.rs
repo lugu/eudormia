@@ -10,13 +10,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const UI: &str = r#"<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Eudormia</title><style>body{font:16px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem}input,button,textarea{margin:.2rem;padding:.35rem}fieldset{margin:.6rem 0}#status{min-height:1.5em}</style><h1>Eudormia</h1><section id=login hidden><p>Enter administrator PIN</p><input id=pin inputmode=numeric maxlength=4 type=password><button onclick=signIn()>Sign in</button></section><section id=app hidden><h2>Schedule</h2><main id=blocks></main><fieldset><legend>Always allowed MAC addresses</legend><textarea id=macs rows=4 cols=30></textarea></fieldset><p><button id=add>Add block</button><button id=save>Save schedule</button></p><h2>System control</h2><p><button onclick=act('pause')>Pause 3 hours</button><button onclick=act('stop')>Stop permanently</button><button onclick=act('reset')>Reset / debug</button><button onclick=logout()>Sign out</button></p></section><p id=status></p><script>const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'],root=document.querySelector('#blocks'),status=document.querySelector('#status'),macs=document.querySelector('#macs');async function api(u,o={}){let r=await fetch(u,o);if(r.status==401){showLogin();throw Error('Sign in required')}if(!r.ok)throw Error(await r.text());return r}function showLogin(){login.hidden=false;app.hidden=true}function row(b={days:[],start:'21:00',end:'07:00'}){let f=document.createElement('fieldset');f.innerHTML=days.map(d=>`<label><input type=checkbox value=${d} ${b.days.includes(d)?'checked':''}>${d.slice(0,3)}</label> `).join('')+`<br>From <input type=time class=start value=${b.start}> to <input type=time class=end value=${b.end}> <button class=remove>Remove</button>`;f.querySelector('.remove').onclick=()=>f.remove();root.append(f)}async function load(){let x=await(await api('/api/schedule')).json();x.blocks.forEach(row);macs.value=(x.exemptMacs||[]).join('\n');app.hidden=false}async function signIn(){try{await api('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pin:pin.value})});login.hidden=true;load()}catch(e){status.textContent=e.message}}async function act(x){try{status.textContent=await(await api('/api/control/'+x,{method:'POST'})).text()}catch(e){status.textContent=e.message}}async function logout(){await fetch('/api/logout',{method:'POST'});showLogin()}add.onclick=()=>row();save.onclick=async()=>{try{let blocks=[...root.children].map(f=>({days:[...f.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value),start:f.querySelector('.start').value,end:f.querySelector('.end').value})),exemptMacs=macs.value.split(/\s+/).filter(Boolean);await api('/api/schedule',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({blocks,exemptMacs})});status.textContent='Saved and active.'}catch(e){status.textContent=e.message}};load().catch(()=>showLogin())</script>"#;
+const UI: &str = r#"<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Eudormia</title><style>body{font:16px/1.45 system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;color:#1f2933}input,button,textarea{margin:.2rem;padding:.35rem}input.wd{width:4.5rem}fieldset{margin:.6rem 0;border:1px solid #d9e2ec;border-radius:6px}.card{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;padding:.75rem 1rem;margin:.75rem 0;background:#f4f7f9;border:1px solid #d9e2ec;border-radius:6px}.pill{padding:.2rem .6rem;border-radius:999px;font-weight:600;background:#e4ecf2;color:#1f2933}.pill.wind{background:#fef3c7;color:#78350f}.pill.rest{background:#e0e7ff;color:#312e81}.pill.paused{background:#e5e7eb;color:#374151}.muted{color:#52606d;font-size:.95rem}.warn{padding:.75rem 1rem;margin:.75rem 0;background:#fffbeb;border:1px solid #f59e0b;border-radius:6px;color:#78350f;font-size:.92rem}code{font-family:ui-monospace,monospace;font-size:.88em}#status{min-height:1.5em;color:#334e68}</style><h1>Eudormia</h1><section id=login hidden><p>Enter administrator PIN</p><input id=pin inputmode=numeric maxlength=4 type=password><button onclick=signIn()>Sign in</button></section><section id=app hidden><div id=live class=card><span id=phase class=pill>Phase: ...</span><span id=shaper class=muted>Shaper: ...</span></div><div id=warn class=warn hidden>Warning: OpenWrt <code>flow_offloading</code> is enabled and may bypass Wind-Down latency shaping. Disable it with: <code>uci set firewall.@defaults[0].flow_offloading='0' &amp;&amp; uci commit firewall &amp;&amp; /etc/init.d/firewall restart</code></div><h2>Schedule</h2><main id=blocks></main><fieldset><legend>Always allowed MAC addresses</legend><textarea id=macs rows=4 cols=30></textarea></fieldset><p><button id=add>Add block</button><button id=save>Save schedule</button></p><h2>System control</h2><p><button onclick=act('pause')>Pause 3 hours</button><button onclick=act('stop')>Stop permanently</button><button onclick=act('reset')>Reset / debug</button><button onclick=logout()>Sign out</button></p></section><p id=status></p><script>const days=['monday','tuesday','wednesday','thursday','friday','saturday','sunday'],root=document.querySelector('#blocks'),status=document.querySelector('#status'),macs=document.querySelector('#macs'),phaseEl=document.querySelector('#phase'),shaperEl=document.querySelector('#shaper'),warnEl=document.querySelector('#warn');async function api(u,o={}){let r=await fetch(u,o);if(r.status==401){showLogin();throw Error('Sign in required')}if(!r.ok)throw Error(await r.text());return r}function showLogin(){login.hidden=false;app.hidden=true}function row(b={days:[],start:'21:00',end:'07:00',windDownMinutes:0}){let f=document.createElement('fieldset');f.innerHTML=days.map(d=>`<label><input type=checkbox value=${d} ${b.days.includes(d)?'checked':''}>${d.slice(0,3)}</label> `).join('')+`<br>From <input type=time class=start value=${b.start}> to <input type=time class=end value=${b.end}> Wind-Down (min) <input type=number class=wd min=0 max=720 step=5 value=${b.windDownMinutes||0}> <button class=remove>Remove</button>`;f.querySelector('.remove').onclick=()=>f.remove();root.append(f)}async function loadStatus(){let s=await(await api('/api/status')).json();phaseEl.textContent='Phase: '+s.phase;phaseEl.className='pill '+(s.phase.startsWith('Wind-Down')?'wind':s.phase=='Rest'?'rest':s.phase=='Paused'||s.phase=='Stopped'?'paused':'normal');shaperEl.textContent='Shaper: '+s.shaper;warnEl.hidden=!s.flowOffloadingWarning}async function load(){let x=await(await api('/api/schedule')).json();root.innerHTML='';x.blocks.forEach(row);macs.value=(x.exemptMacs||[]).join('\n');await loadStatus();app.hidden=false}async function signIn(){try{await api('/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pin:pin.value})});login.hidden=true;load()}catch(e){status.textContent=e.message}}async function act(x){try{status.textContent=await(await api('/api/control/'+x,{method:'POST'})).text();await loadStatus()}catch(e){status.textContent=e.message}}async function logout(){await fetch('/api/logout',{method:'POST'});showLogin()}add.onclick=()=>row();save.onclick=async()=>{try{let blocks=[...root.children].map(f=>({days:[...f.querySelectorAll('input[type=checkbox]:checked')].map(x=>x.value),start:f.querySelector('.start').value,end:f.querySelector('.end').value,windDownMinutes:Math.max(0,parseInt(f.querySelector('.wd').value,10)||0)})),exemptMacs=macs.value.split(/\s+/).filter(Boolean);await api('/api/schedule',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({blocks,exemptMacs})});await loadStatus();status.textContent='Saved and active.'}catch(e){status.textContent=e.message}};load().catch(()=>showLogin())</script>"#;
 
 pub enum WebAction {
     Schedule,
     Pause,
     Stop,
     Reset,
+    Status,
 }
 struct Auth {
     pin: Option<String>,
@@ -168,6 +169,16 @@ fn handle(
         eprintln!("eudormia: expired pause persisted and control resumed");
     }
     match (method, route) {
+        ("GET", "/api/status") => match apply(active, WebAction::Status) {
+            Ok(reply) => respond(stream, 200, "application/json", &reply, None),
+            Err(error) => respond(
+                stream,
+                500,
+                "text/plain",
+                &format!("Status failed: {error}"),
+                None,
+            ),
+        },
         ("GET", "/api/schedule") => {
             respond(stream, 200, "application/json", &active.to_json(), None)
         }
@@ -372,5 +383,68 @@ mod tests {
         assert!(auth.allowed(&headers));
         auth.logout(&headers);
         assert!(!auth.allowed(&headers));
+    }
+    #[test]
+    fn api_status_and_wind_down_schedule_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "eudormia-web-test-{}.toml",
+            std::process::id()
+        ));
+        let mut active = Config::default();
+        let mut auth = Auth::new(None);
+
+        let put_body = r#"{"blocks":[{"days":["monday","tuesday"],"start":"21:00","end":"07:00","windDownMinutes":45}],"exemptMacs":[]}"#;
+        let send = |raw: &str, active: &mut Config, auth: &mut Auth| {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(raw.as_bytes()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let mut apply = |_cfg: &Config, action: WebAction| match action {
+                WebAction::Status => Ok(
+                    r#"{"phase":"Wind-Down (Step 2/4)","shaper":"active","flowOffloadingWarning":true}"#
+                        .to_string(),
+                ),
+                _ => Ok("Schedule active".to_string()),
+            };
+            handle(&mut server, &path, active, auth, &mut apply).unwrap();
+            drop(server);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+
+        let put_req = format!(
+            "PUT /api/schedule HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            put_body.len(),
+            put_body
+        );
+        let put_resp = send(&put_req, &mut active, &mut auth);
+        assert!(put_resp.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(active.block.len(), 1);
+        assert_eq!(active.block[0].wind_down_minutes, 45);
+
+        let get_resp = send(
+            "GET /api/schedule HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            &mut active,
+            &mut auth,
+        );
+        assert!(get_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(get_resp.contains("\"windDownMinutes\":45"));
+
+        let status_resp = send(
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            &mut active,
+            &mut auth,
+        );
+        assert!(status_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(status_resp.contains("Content-Type: application/json"));
+        assert!(status_resp.contains("\"phase\":\"Wind-Down (Step 2/4)\""));
+        assert!(status_resp.contains("\"shaper\":\"active\""));
+        assert!(status_resp.contains("\"flowOffloadingWarning\":true"));
+
+        assert!(UI.contains("Wind-Down (min)"));
+        assert!(UI.contains("/api/status"));
+        let _ = std::fs::remove_file(path);
     }
 }

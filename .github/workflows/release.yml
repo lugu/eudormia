@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (for example, v0.2.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Test and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            artifact: eudormia-linux-x86_64-musl
+          - target: aarch64-unknown-linux-musl
+            artifact: eudormia-linux-aarch64-musl
+          - target: armv7-unknown-linux-musleabihf
+            artifact: eudormia-linux-armv7-musleabihf
+    # Note on MIPS routers (mips-unknown-linux-musl / mipsel-unknown-linux-musl):
+    # Rust demoted MIPS targets to Tier 3, so prebuilt standard libraries are not
+    # shipped on rustup. Build for MIPS with the OpenWrt SDK (`openwrt/Makefile`)
+    # or Rust nightly `-Z build-std=std,panic_abort --target mipsel-unknown-linux-musl`.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: ${{ matrix.target }}
+      - name: Build stripped static musl binary
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/eudormia" "dist/${{ matrix.artifact }}"
+          file "dist/${{ matrix.artifact }}"
+          ls -lh "dist/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Include OpenWrt helper files and generate SHA-256 checksums
+        run: |
+          cp openwrt/eudormia.init dist/eudormia.init
+          cp openwrt/dnsmasq-eudormia.conf dist/dnsmasq-eudormia.conf
+          cp eudormia.toml.example dist/eudormia.toml.example
+          cd dist
+          sha256sum eudormia-linux-* eudormia.init dnsmasq-eudormia.conf eudormia.toml.example > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/eudormia-linux-*
+            dist/eudormia.init
+            dist/dnsmasq-eudormia.conf
+            dist/eudormia.toml.example
+            dist/SHA256SUMS.txt

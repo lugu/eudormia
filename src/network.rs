@@ -64,6 +64,30 @@ pub(crate) fn parse_lan_status(output: &str) -> Option<String> {
         .find_map(|key| json_string(output, key))
 }
 
+/// Parses the output of `uci get firewall.@defaults[0].flow_offloading`.
+/// Returns `Some(true)` when enabled (`"1"`), `Some(false)` when disabled (`"0"`),
+/// and `None` for any other value.
+pub fn parse_flow_offloading(output: &str) -> Option<bool> {
+    match output.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Detects whether OpenWrt software/hardware flow offloading is enabled via UCI.
+/// Returns `None` gracefully on non-OpenWrt Linux hosts where `uci` is absent.
+pub fn detect_flow_offloading() -> Option<bool> {
+    let output = Command::new("uci")
+        .args(["get", "firewall.@defaults[0].flow_offloading"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_flow_offloading(&String::from_utf8_lossy(&output.stdout))
+}
+
 fn json_string(input: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let value = input.find(&needle).and_then(|start| {
@@ -94,5 +118,18 @@ mod tests {
             parse_lan_status(r#"{ "device": "lan", "l3_device": "br-lan" }"#),
             Some("br-lan".into())
         );
+    }
+    #[test]
+    fn parses_openwrt_flow_offloading_uci_values() {
+        assert_eq!(parse_flow_offloading("1\n"), Some(true));
+        assert_eq!(parse_flow_offloading(" 1 \r\n"), Some(true));
+        assert_eq!(parse_flow_offloading("0\n"), Some(false));
+        assert_eq!(parse_flow_offloading(""), None);
+        assert_eq!(parse_flow_offloading("uci: Entry not found\n"), None);
+    }
+    #[test]
+    fn detect_flow_offloading_is_graceful_without_uci() {
+        // Must never panic or fail on non-OpenWrt Linux hosts.
+        let _ = detect_flow_offloading();
     }
 }

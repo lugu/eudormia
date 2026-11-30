@@ -38,6 +38,9 @@ pub trait Firewall {
     fn diagnostic(&self) -> Result<String, FirewallError> {
         Ok("firewall policy reconciled".into())
     }
+    fn shaper_available(&self) -> bool {
+        false
+    }
 }
 
 /// Firewall backend for OpenWrt's nftables stack with optional `tc` Wind-Down shaping.
@@ -284,6 +287,10 @@ impl Firewall for NftablesFirewall {
             self.shaper.diagnostic()
         ))
     }
+
+    fn shaper_available(&self) -> bool {
+        self.shaper.is_available()
+    }
 }
 
 fn nft_string(value: &str) -> Option<String> {
@@ -300,9 +307,14 @@ pub struct FakeFirewall {
     fail_next: Option<String>,
     exempt_macs: Vec<String>,
     teardowns: usize,
+    shaper_available: bool,
 }
 
 impl FakeFirewall {
+    pub fn with_shaper_available(mut self, available: bool) -> Self {
+        self.shaper_available = available;
+        self
+    }
     pub fn is_blocked(&self) -> bool {
         self.blocked
     }
@@ -366,6 +378,9 @@ impl Firewall for FakeFirewall {
             "fake firewall: blocked={}, phase={:?}",
             self.blocked, self.phase
         ))
+    }
+    fn shaper_available(&self) -> bool {
+        self.shaper_available
     }
 }
 

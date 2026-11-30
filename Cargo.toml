@@ -1,9 +1,16 @@
 [package]
 name = "eudormia"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Event-driven scheduled network blocking for OpenWrt"
 
 [dependencies]
 libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

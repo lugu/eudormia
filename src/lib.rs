@@ -14,9 +14,9 @@ pub mod timer;
 pub mod web;
 
 pub use config::{Config, ConfigError, ControlState};
-pub use controller::{Controller, ControllerError};
+pub use controller::{Controller, ControllerError, LiveStatus};
 pub use firewall::{FakeFirewall, Firewall, FirewallError, NftablesFirewall};
-pub use network::{Interfaces, NetworkError};
+pub use network::{detect_flow_offloading, parse_flow_offloading, Interfaces, NetworkError};
 pub use schedule::{Schedule, ScheduleError, SchedulePhase, TimeOfWeek, Weekday, WIND_DOWN_STEPS};
 pub use shaper::{
     FakeShaper, LatencyStep, LinuxTcShaper, ShaperCapabilities, ShaperError, TrafficShaper,

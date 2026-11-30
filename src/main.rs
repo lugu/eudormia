@@ -27,10 +27,17 @@ fn run(path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let schedule = config.schedule()?;
     let timer = LinuxTimer::new()?;
     let interfaces = Interfaces::detect()?;
+    let flow_offloading_warning = eudormia::detect_flow_offloading() == Some(true);
+    if flow_offloading_warning {
+        eprintln!(
+            "eudormia: warning: OpenWrt flow_offloading is enabled; Wind-Down latency shaping may be bypassed. Disable it with: uci set firewall.@defaults[0].flow_offloading='0' && uci commit firewall && /etc/init.d/firewall restart"
+        );
+    }
     let firewall = NftablesFirewall::new(interfaces.lan, interfaces.wan);
     let mut initial = Controller::new(schedule, firewall, timer)
         .with_exempt_macs(config.exempt_macs().to_vec())
-        .with_control(config.control.clone());
+        .with_control(config.control.clone())
+        .with_flow_offloading_warning(flow_offloading_warning);
     initial.reconcile_at(local_time_of_week()?, unix_now())?;
     let controller = Arc::new(Mutex::new(initial));
     let timer_fd = controller
@@ -63,6 +70,7 @@ fn run(path: &str) -> Result<(), Box<dyn std::error::Error>> {
                 WebAction::Reset => controller
                     .reset_and_diagnose(now, unix_now())
                     .map_err(|e| e.to_string()),
+                WebAction::Status => Ok(controller.status(now, unix_now()).to_json()),
             }
         }) {
             eprintln!("eudormia: web server stopped: {error}");
